@@ -21,6 +21,7 @@ import {
   ChevronDown,
   ChevronUp,
   Award,
+  AlertTriangle,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
 import { EditCourseModal } from '../components/EditCourseModal';
@@ -53,6 +54,9 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
 
   // Video switcher modal
   const [videoModalChapter, setVideoModalChapter] = useState<CourseChapter | null>(null);
+  const [videoModalError, setVideoModalError] = useState<string | null>(null);
+  const [customVideoUrl, setCustomVideoUrl] = useState('');
+  const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
 
   // Final Comprehensive Assessment status
   const [examStatus, setExamStatus] = useState<FinalExamStatus | null>(null);
@@ -182,8 +186,8 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
       });
 
       if (res.ok) {
-        const updatedCourse = await res.json();
-        setCourse(updatedCourse);
+        const data = await res.json();
+        setCourse(data.course || data);
         onRefreshCourses();
         setIsAddingChapter(false);
         setNewChapterTitle('');
@@ -198,7 +202,7 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
 
   const handleDeleteChapter = async (chapterId: string, chapterTitle: string) => {
     if (course.chapters.length <= 1) {
-      alert('A course must contain at least one lecture.');
+      setLayoutNotice('A course must contain at least one lecture.');
       return;
     }
     if (!confirm(`Are you sure you want to remove "${chapterTitle}" from this course?`)) {
@@ -211,8 +215,8 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
         method: 'DELETE',
       });
       if (res.ok) {
-        const updatedCourse = await res.json();
-        setCourse(updatedCourse);
+        const data = await res.json();
+        setCourse(data.course || data);
         onRefreshCourses();
       }
     } catch (err) {
@@ -229,8 +233,8 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
         method: 'POST',
       });
       if (res.ok) {
-        const updatedCourse = await res.json();
-        setCourse(updatedCourse);
+        const data = await res.json();
+        setCourse(data.course || data);
         onRefreshCourses();
       }
     } catch (err) {
@@ -240,40 +244,88 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
     }
   };
 
-  const handleSelectAlternativeVideo = async (chapterId: string, video: VideoRecommendation) => {
+  const handleSelectAlternativeVideo = async (
+    chapterId: string,
+    video: Partial<VideoRecommendation> & { id?: string; videoId?: string },
+    isCustomUrl = false
+  ) => {
     setActionLoadingId(`video-${chapterId}`);
+    setVideoModalError(null);
     try {
       const token = localStorage.getItem('coursestudio_token') || user?.id || '';
+      const payload = isCustomUrl
+        ? { videoId: video.id || video.videoId }
+        : {
+            videoId: video.id || video.videoId,
+            videoTitle: video.title,
+            title: video.title,
+            videoChannel: video.channel || video.channelTitle,
+            channel: video.channel || video.channelTitle,
+            thumbnailUrl: video.thumbnailUrl,
+            relevanceScore: video.relevanceScore,
+            score: video.relevanceScore,
+            matchReason: video.matchReason,
+          };
+
       const res = await fetch(`/api/courses/${course.id}/chapters/${chapterId}/select-video`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({
-          videoId: video.id || video.videoId,
-          videoTitle: video.title,
-          title: video.title,
-          videoChannel: video.channel || video.channelTitle,
-          channel: video.channel || video.channelTitle,
-          thumbnailUrl: video.thumbnailUrl,
-          relevanceScore: video.relevanceScore,
-          score: video.relevanceScore,
-          matchReason: video.matchReason,
-        }),
+        body: JSON.stringify(payload),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        const data = await res.json();
         const updatedCourse = data.course || data;
         setCourse(updatedCourse);
         onRefreshCourses();
         setVideoModalChapter(null);
+        setCustomVideoUrl('');
+        setVideoModalError(null);
       } else {
-        const errData = await res.json().catch(() => ({}));
-        alert(errData.error || 'Failed to update video. Please try again.');
+        if (data.course) {
+          setCourse(data.course);
+          const updatedCh = data.course.chapters?.find(
+            (c: CourseChapter) => (c.id || String(c.chapterNumber)) === chapterId
+          );
+          if (updatedCh) setVideoModalChapter(updatedCh);
+        }
+        setVideoModalError(data.error || 'Selected video failed the chapter relevance check.');
       }
     } catch (err) {
       console.error('Error selecting video:', err);
+      setVideoModalError('Network error while checking video relevance. Please try again.');
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
+  const handleRefreshModalVideos = async (chapterId: string) => {
+    setActionLoadingId(`refresh-${chapterId}`);
+    setVideoModalError(null);
+    try {
+      const token = localStorage.getItem('coursestudio_token') || user?.id || '';
+      const res = await fetch(`/api/courses/${course.id}/chapters/${chapterId}/refresh-videos`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.course) {
+        setCourse(data.course);
+        onRefreshCourses();
+        const updatedCh = data.course.chapters?.find(
+          (c: CourseChapter) => (c.id || String(c.chapterNumber)) === chapterId
+        );
+        if (updatedCh) setVideoModalChapter(updatedCh);
+        if (!updatedCh?.videoId) {
+          setVideoModalError(data.message || 'No new matching videos found.');
+        }
+      } else {
+        setVideoModalError(data.error || 'Failed to refresh videos.');
+      }
+    } catch {
+      setVideoModalError('Network error refreshing videos.');
     } finally {
       setActionLoadingId(null);
     }
@@ -294,7 +346,7 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
         navigate('/my-courses');
       } else {
         const errData = await res.json().catch(() => ({}));
-        alert(errData.error || 'Failed to delete course');
+        setLayoutNotice(errData.error || 'Failed to delete course');
       }
     } catch (err) {
       console.error('Error deleting course:', err);
@@ -564,14 +616,25 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
                       {/* Video recommendation tag with Switch button or empty-state notice */}
                       {course.includeVideo && (
                         chapter.videoId ? (
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#8150E8] bg-purple-50 px-2 py-0.5 rounded-md border border-purple-100">
                               <Video className="w-3 h-3" />
-                              <span>{chapter.relevanceScore || 95}% Match</span>
+                              <span>
+                                {chapter.relevanceScore || 75}% · {chapter.videoClassification || ((chapter.relevanceScore || 0) >= 85 ? 'Highly relevant' : 'Relevant')}
+                              </span>
                             </span>
 
+                            {chapter.videoAnalysisStatus === 'incomplete_no_transcript' && (
+                              <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
+                                Incomplete (No Transcript)
+                              </span>
+                            )}
+
                             <button
-                              onClick={() => setVideoModalChapter(chapter)}
+                              onClick={() => {
+                                setVideoModalError(null);
+                                setVideoModalChapter(chapter);
+                              }}
                               className="text-[11px] font-semibold text-purple-700 hover:text-purple-900 underline cursor-pointer"
                             >
                               Switch Video
@@ -586,13 +649,20 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
                       )}
                     </div>
 
-                    {/* Educational Match Rationale */}
-                    {chapter.videoMatchReason && (
+                    {/* Educational Match Rationale & Detected Video Content */}
+                    {(chapter.videoSummary || chapter.videoMatchReason) && (
                       <div className="mt-2.5 p-2.5 bg-slate-50 rounded-xl border border-slate-150 text-[11px] text-slate-600 flex items-start gap-2">
                         <Sparkles className="w-3.5 h-3.5 text-[#8150E8] shrink-0 mt-0.5" />
-                        <span>
-                          <strong>Recommendation Match Factor:</strong> {chapter.videoMatchReason}
-                        </span>
+                        <div className="space-y-0.5">
+                          {chapter.videoDetectedSubject && (
+                            <span className="font-semibold text-slate-800 block">
+                              Detected Video Subject: {chapter.videoDetectedSubject}
+                            </span>
+                          )}
+                          <span>
+                            {chapter.videoSummary || chapter.videoMatchReason}
+                          </span>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -848,12 +918,31 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
                 </p>
               </div>
               <button
-                onClick={() => setVideoModalChapter(null)}
-                className="text-xs font-semibold text-slate-400 hover:text-slate-700"
+                onClick={() => {
+                  setVideoModalError(null);
+                  setVideoModalChapter(null);
+                }}
+                className="text-xs font-semibold text-slate-400 hover:text-slate-700 cursor-pointer"
               >
                 Close
               </button>
             </div>
+
+            {layoutNotice && (
+              <div className="mb-3 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                {layoutNotice}
+              </div>
+            )}
+
+            {videoModalError && (
+              <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="block text-rose-900">Video Rejected by Relevance Pipeline</strong>
+                  <span>{videoModalError}</span>
+                </div>
+              </div>
+            )}
 
             <div className="space-y-3">
               {/* Currently Selected Video */}
@@ -863,7 +952,7 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
                     Current Video
                   </span>
                   <span className="text-xs font-bold text-emerald-700">
-                    {videoModalChapter.relevanceScore || 96}% Score
+                    {videoModalChapter.relevanceScore || 75}% · {videoModalChapter.videoClassification || 'Relevant'}
                   </span>
                 </div>
                 <h4 className="text-xs font-bold text-slate-900">
@@ -876,9 +965,26 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
 
               {/* Alternative Videos */}
               <div className="pt-2">
-                <h4 className="text-xs font-bold text-slate-700 mb-2">
-                  Alternative Recommended Videos (Different Instructors & Explanations)
-                </h4>
+                <div className="flex items-center justify-between mb-2">
+                  <h4 className="text-xs font-bold text-slate-700">
+                    Alternative Recommended Videos
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => handleRefreshModalVideos(videoModalChapter.id || String(videoModalChapter.chapterNumber))}
+                    disabled={actionLoadingId === `refresh-${videoModalChapter.id || videoModalChapter.chapterNumber}`}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#8150E8] hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${
+                        actionLoadingId === `refresh-${videoModalChapter.id || videoModalChapter.chapterNumber}`
+                          ? 'animate-spin'
+                          : ''
+                      }`}
+                    />
+                    <span>Find Fresh Videos</span>
+                  </button>
+                </div>
 
                 {videoModalChapter.alternativeVideos && videoModalChapter.alternativeVideos.length > 0 ? (
                   <div className="space-y-2.5">
@@ -891,22 +997,22 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
                           <h5 className="text-xs font-bold text-slate-900 line-clamp-1">
                             {alt.title}
                           </h5>
-                          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+                          <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500">
                             <span>{alt.channel || alt.channelTitle}</span>
                             <span>·</span>
                             <span className="font-semibold text-emerald-600">
-                              {alt.relevanceScore}% Match
+                              {alt.relevanceScore}% ({alt.classification || (alt.relevanceScore >= 85 ? 'Highly relevant' : 'Relevant')})
                             </span>
                           </div>
-                          {alt.matchReason && (
-                            <p className="text-[10px] text-slate-400 mt-1 line-clamp-1">
-                              {alt.matchReason}
+                          {(alt.videoSummary || alt.matchReason) && (
+                            <p className="text-[10px] text-slate-400 mt-1 line-clamp-2">
+                              {alt.videoSummary || alt.matchReason}
                             </p>
                           )}
                         </div>
 
                         <button
-                          onClick={() => handleSelectAlternativeVideo(videoModalChapter.id || String(videoModalChapter.chapterNumber), alt)}
+                          onClick={() => handleSelectAlternativeVideo(videoModalChapter.id || String(videoModalChapter.chapterNumber), alt, false)}
                           disabled={actionLoadingId === `video-${videoModalChapter.id || videoModalChapter.chapterNumber}`}
                           className="px-3.5 py-1.5 text-xs font-bold text-white rounded-lg transition-transform active:scale-95 disabled:opacity-50 shrink-0 cursor-pointer"
                           style={{ backgroundColor: '#8150E8' }}
@@ -921,6 +1027,40 @@ export const CourseLayoutPage: React.FC<CourseLayoutPageProps> = ({
                     No alternative videos cached for this lecture yet.
                   </p>
                 )}
+
+                <div className="pt-3 border-t border-slate-100 mt-3">
+                  <h4 className="text-xs font-bold text-slate-700 mb-1.5">
+                    Or Paste a YouTube URL / Video ID (Verified Before Saving)
+                  </h4>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!customVideoUrl.trim()) return;
+                      handleSelectAlternativeVideo(
+                        videoModalChapter.id || String(videoModalChapter.chapterNumber),
+                        { id: customVideoUrl.trim(), videoId: customVideoUrl.trim() },
+                        true
+                      );
+                    }}
+                    className="flex gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={customVideoUrl}
+                      onChange={(e) => setCustomVideoUrl(e.target.value)}
+                      placeholder="https://www.youtube.com/watch?v=..."
+                      className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-[#8150E8]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!customVideoUrl.trim() || actionLoadingId === `video-${videoModalChapter.id || videoModalChapter.chapterNumber}`}
+                      className="px-4 py-2 text-xs font-bold text-white rounded-lg disabled:opacity-50 shrink-0 cursor-pointer"
+                      style={{ backgroundColor: '#8150E8' }}
+                    >
+                      Verify & Set
+                    </button>
+                  </form>
+                </div>
               </div>
             </div>
           </div>

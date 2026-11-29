@@ -3,8 +3,22 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   CourseChapter,
   EducationalVideo,
+  VideoAnalysisStatus,
+  VideoRelevanceBreakdown,
+  VideoRelevanceClassification,
   VideoRelevanceEvaluation,
 } from '../types/index.ts';
+import {
+  buildTranscriptSummary,
+  chunkTranscript,
+  clearVideoTranscriptCache,
+  detectMisleadingTitle,
+  extractConceptsFromTranscript,
+  fetchPermittedYouTubeVideoInfo,
+  getYouTubeCategoryName,
+  parseTimestampsFromDescription,
+  type EnrichedVideoInfo,
+} from './videoTranscriptService.ts';
 
 export const NO_RELEVANT_VIDEOS_MESSAGE =
   'No relevant educational videos found for this chapter. Please try again later.';
@@ -14,8 +28,15 @@ export const DEFAULT_RELEVANCE_THRESHOLD = (() => {
   if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 100) {
     return Math.round(parsed);
   }
-  return 80;
+  return 70; // 70-84: Relevant, 85-100: Highly relevant, 50-69: Needs review, <50: Reject
 })();
+
+export function classifyRelevanceScore(score: number): VideoRelevanceClassification {
+  if (score >= 85) return 'Highly relevant';
+  if (score >= 70) return 'Relevant';
+  if (score >= 50) return 'Needs review';
+  return 'Reject';
+}
 
 export interface RawYouTubeCandidate {
   id: string;
@@ -28,7 +49,13 @@ export interface RawYouTubeCandidate {
   thumbnailUrl: string;
   isEmbeddable: boolean;
   tags?: string[];
+  categoryId?: string;
+  categoryName?: string;
   defaultAudioLanguage?: string;
+  transcriptText?: string;
+  transcriptAvailable?: boolean;
+  timestamps?: Array<{ time: string; label: string }>;
+  skipTranscriptFetch?: boolean;
   source: 'youtube_api' | 'youtube_search' | 'injected';
 }
 
@@ -37,6 +64,7 @@ export interface ChapterVideoContext {
   category: string;
   chapterTitle: string;
   chapterDescription?: string;
+  chapterMaterial?: string;
   subtopics?: string[];
   importantConcepts?: string[];
   learningObjectives?: string[];
@@ -46,6 +74,7 @@ export interface ChapterVideoContext {
   targetMinutes?: number;
   limit?: number;
   threshold?: number;
+  rejectedVideoIds?: string[];
 }
 
 export interface ChapterVideoRecommendationResult {
@@ -61,8 +90,10 @@ export interface ChapterVideoRecommendationResult {
     title: string;
     channel: string;
     relevanceScore: number;
+    classification?: VideoRelevanceClassification;
     reason: string;
   }>;
+  rejectedVideoIds: string[];
   status: 'found' | 'no_relevant_videos' | 'api_error' | 'disabled';
   message: string;
   threshold: number;
@@ -85,7 +116,9 @@ export interface VideoServiceDependencies {
   ai?: GoogleGenAI | null;
   youtubeApiKey?: string;
   searchOverride?: (query: string) => Promise<RawYouTubeCandidate[]>;
+  videoInfoOverride?: (candidate: RawYouTubeCandidate) => Promise<EnrichedVideoInfo>;
   verifyEmbeddable?: boolean;
+  skipTranscriptFetch?: boolean;
   threshold?: number;
 }
 
@@ -97,6 +130,7 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 
 export function clearVideoRecommendationCache(): void {
   chapterRecommendationCache.clear();
+  clearVideoTranscriptCache();
 }
 
 // ---------------------------------------------------------------------------
@@ -104,73 +138,15 @@ export function clearVideoRecommendationCache(): void {
 // ---------------------------------------------------------------------------
 
 const GENERIC_WORDS = new Set([
-  'introduction',
-  'intro',
-  'basics',
-  'basic',
-  'fundamentals',
-  'fundamental',
-  'overview',
-  'concepts',
-  'concept',
-  'chapter',
-  'lecture',
-  'lesson',
-  'module',
-  'unit',
-  'day',
-  'part',
-  'course',
-  'tutorial',
-  'guide',
-  'explained',
-  'for',
-  'beginners',
-  'beginner',
-  'intermediate',
-  'advanced',
-  'advance',
-  'and',
-  'the',
-  'with',
-  'using',
-  'from',
-  'into',
-  'core',
-  'getting',
-  'started',
-  'complete',
-  'full',
-  'mastery',
-  'masterclass',
-  'learn',
-  'learning',
-  'practical',
-  'real',
-  'world',
-  'applied',
-  'project',
-  'capstone',
-  'case',
-  'study',
-  'foundation',
-  'foundations',
-  'essential',
-  'essentials',
-  'modern',
-  'hands',
-  'on',
-  'step',
-  'by',
-  'how',
-  'to',
-  'what',
-  'is',
-  'are',
-  'in',
-  'of',
-  'on',
-  'at',
+  'introduction', 'intro', 'basics', 'basic', 'fundamentals', 'fundamental',
+  'overview', 'concepts', 'concept', 'chapter', 'lecture', 'lesson', 'module',
+  'unit', 'day', 'part', 'course', 'tutorial', 'guide', 'explained', 'for',
+  'beginners', 'beginner', 'intermediate', 'advanced', 'advance', 'and', 'the',
+  'with', 'using', 'from', 'into', 'core', 'getting', 'started', 'complete',
+  'full', 'mastery', 'masterclass', 'learn', 'learning', 'practical', 'real',
+  'world', 'applied', 'project', 'capstone', 'case', 'study', 'foundation',
+  'foundations', 'essential', 'essentials', 'modern', 'hands', 'on', 'step',
+  'by', 'how', 'to', 'what', 'is', 'are', 'in', 'of', 'at',
 ]);
 
 type DomainId =
@@ -199,41 +175,20 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'digital_marketing',
     label: 'Digital Marketing',
     patterns: [
-      /\bdigital marketing\b/i,
-      /\bsearch engine optimization\b/i,
-      /\bseo\b/i,
-      /\bsem\b/i,
-      /\bppc\b/i,
-      /\bpay per click\b/i,
-      /\bgoogle ads\b/i,
-      /\bfacebook ads\b/i,
-      /\bmeta ads\b/i,
-      /\bsocial media marketing\b/i,
-      /\bemail marketing\b/i,
-      /\bcontent marketing\b/i,
-      /\baffiliate marketing\b/i,
-      /\bmarketing analytics\b/i,
-      /\bgoogle analytics\b/i,
-      /\bconversion rate\b/i,
-      /\bcopywriting\b/i,
-      /\bkeyword research\b/i,
-      /\bbacklink/i,
-      /\badvertising\b/i,
+      /\bdigital marketing\b/i, /\bsearch engine optimization\b/i, /\bseo\b/i,
+      /\bsem\b/i, /\bppc\b/i, /\bpay per click\b/i, /\bgoogle ads\b/i,
+      /\bfacebook ads\b/i, /\bmeta ads\b/i, /\bsocial media marketing\b/i,
+      /\bemail marketing\b/i, /\bcontent marketing\b/i, /\baffiliate marketing\b/i,
+      /\bmarketing analytics\b/i, /\bgoogle analytics\b/i, /\bconversion rate\b/i,
+      /\bcopywriting\b/i, /\bkeyword research\b/i, /\bbacklink/i, /\badvertising\b/i,
     ],
   },
   {
     id: 'python',
     label: 'Python Programming',
     patterns: [
-      /\bpython\b/i,
-      /\bdjango\b/i,
-      /\bflask\b/i,
-      /\bfastapi\b/i,
-      /\bpandas\b/i,
-      /\bnumpy\b/i,
-      /\bpep ?8\b/i,
-      /\bf-string/i,
-      /\blist comprehension/i,
+      /\bpython\b/i, /\bdjango\b/i, /\bflask\b/i, /\bfastapi\b/i,
+      /\bpandas\b/i, /\bnumpy\b/i, /\bpep ?8\b/i, /\bf-string/i, /\blist comprehension/i,
     ],
     compatibleWith: ['machine_learning', 'dsa', 'web_development'],
   },
@@ -241,22 +196,11 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'machine_learning',
     label: 'Machine Learning',
     patterns: [
-      /\bmachine learning\b/i,
-      /\bdeep learning\b/i,
-      /\bneural network/i,
-      /\bsupervised learning\b/i,
-      /\bunsupervised learning\b/i,
-      /\breinforcement learning\b/i,
-      /\bgradient descent\b/i,
-      /\bbackpropagation\b/i,
-      /\bscikit-learn\b/i,
-      /\btensorflow\b/i,
-      /\bpytorch\b/i,
-      /\blinear regression\b/i,
-      /\blogistic regression\b/i,
-      /\brandom forest\b/i,
-      /\bk-means\b/i,
-      /\bclustering\b/i,
+      /\bmachine learning\b/i, /\bdeep learning\b/i, /\bneural network/i,
+      /\bsupervised learning\b/i, /\bunsupervised learning\b/i, /\breinforcement learning\b/i,
+      /\bgradient descent\b/i, /\bbackpropagation\b/i, /\bscikit-learn\b/i,
+      /\btensorflow\b/i, /\bpytorch\b/i, /\blinear regression\b/i,
+      /\blogistic regression\b/i, /\brandom forest\b/i, /\bk-means\b/i, /\bclustering\b/i,
     ],
     compatibleWith: ['python'],
   },
@@ -264,24 +208,11 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'web_development',
     label: 'Web Development',
     patterns: [
-      /\bweb development\b/i,
-      /\bfrontend\b/i,
-      /\bfront-end\b/i,
-      /\bbackend\b/i,
-      /\bfull[- ]?stack\b/i,
-      /\bhtml5?\b/i,
-      /\bcss3?\b/i,
-      /\bflexbox\b/i,
-      /\bcss grid\b/i,
-      /\bjavascript\b/i,
-      /\btypescript\b/i,
-      /\breact(?:\.js|js)?\b/i,
-      /\bnext\.?js\b/i,
-      /\bnode\.?js\b/i,
-      /\bexpress\.?js\b/i,
-      /\btailwind\b/i,
-      /\bdom manipulation\b/i,
-      /\brest api\b/i,
+      /\bweb development\b/i, /\bfrontend\b/i, /\bfront-end\b/i, /\bbackend\b/i,
+      /\bfull[- ]?stack\b/i, /\bhtml5?\b/i, /\bcss3?\b/i, /\bflexbox\b/i,
+      /\bcss grid\b/i, /\bjavascript\b/i, /\btypescript\b/i, /\breact(?:\.js|js)?\b/i,
+      /\bnext\.?js\b/i, /\bnode\.?js\b/i, /\bexpress\.?js\b/i, /\btailwind\b/i,
+      /\bdom manipulation\b/i, /\brest api\b/i,
     ],
     compatibleWith: ['python'],
   },
@@ -289,23 +220,11 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'dsa',
     label: 'Data Structures and Algorithms',
     patterns: [
-      /\bdata structures?\b/i,
-      /\bdsa\b/i,
-      /\balgorithms?\b/i,
-      /\blinked list/i,
-      /\bbinary tree/i,
-      /\bbinary search\b/i,
-      /\bmerge sort\b/i,
-      /\bquick sort\b/i,
-      /\bsorting algorithm/i,
-      /\bsearching algorithm/i,
-      /\bhash table/i,
-      /\bhash map/i,
-      /\bgraph traversal\b/i,
-      /\bdynamic programming\b/i,
-      /\bbig[- ]o\b/i,
-      /\bleetcode\b/i,
-      /\bstack and queue/i,
+      /\bdata structures?\b/i, /\bdsa\b/i, /\balgorithms?\b/i, /\blinked list/i,
+      /\bbinary tree/i, /\bbinary search\b/i, /\bmerge sort\b/i, /\bquick sort\b/i,
+      /\bsorting algorithm/i, /\bsearching algorithm/i, /\bhash table/i, /\bhash map/i,
+      /\bgraph traversal\b/i, /\bdynamic programming\b/i, /\bbig[- ]o\b/i,
+      /\bleetcode\b/i, /\bstack and queue/i,
     ],
     compatibleWith: ['python', 'cpp', 'java', 'c_programming'],
   },
@@ -313,15 +232,8 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'c_programming',
     label: 'C Programming',
     patterns: [
-      /\bc programming\b/i,
-      /\bc language\b/i,
-      /\bansi c\b/i,
-      /\bprintf\b/i,
-      /\bscanf\b/i,
-      /\bpointer arithmetic\b/i,
-      /\bmalloc\b/i,
-      /\bstdio\.h\b/i,
-      /\bin c\b/i,
+      /\bc programming\b/i, /\bc language\b/i, /\bansi c\b/i, /\bprintf\b/i,
+      /\bscanf\b/i, /\bpointer arithmetic\b/i, /\bmalloc\b/i, /\bstdio\.h\b/i, /\bin c\b/i,
     ],
     compatibleWith: ['dsa'],
   },
@@ -335,11 +247,8 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'java',
     label: 'Java Programming',
     patterns: [
-      /\bjava\b(?!script)/i,
-      /\bjvm\b/i,
-      /\bjdk\b/i,
-      /\bspring boot\b/i,
-      /\bpublic static void main\b/i,
+      /\bjava\b(?!script)/i, /\bjvm\b/i, /\bjdk\b/i,
+      /\bspring boot\b/i, /\bpublic static void main\b/i,
     ],
     compatibleWith: ['dsa'],
   },
@@ -347,56 +256,34 @@ const DOMAIN_DEFINITIONS: DomainDefinition[] = [
     id: 'sql_dbms',
     label: 'SQL & DBMS',
     patterns: [
-      /\bsql\b/i,
-      /\bdbms\b/i,
-      /\bdatabase management\b/i,
-      /\brelational database/i,
-      /\bnormalization\b/i,
-      /\bbcnf\b/i,
-      /\b1nf\b|\b2nf\b|\b3nf\b/i,
-      /\ber diagram/i,
-      /\bprimary key\b/i,
-      /\bforeign key\b/i,
-      /\bpostgresql\b|\bmysql\b|\bsqlite\b/i,
+      /\bsql\b/i, /\bdbms\b/i, /\bdatabase management\b/i, /\brelational database/i,
+      /\bnormalization\b/i, /\bbcnf\b/i, /\b1nf\b|\b2nf\b|\b3nf\b/i,
+      /\ber diagram/i, /\bprimary key\b/i, /\bforeign key\b/i,
+      /\bfunctional dependenc/i, /\bacid propert/i, /\bpostgresql\b|\bmysql\b|\bsqlite\b/i,
     ],
   },
   {
     id: 'computer_networks',
     label: 'Computer Networks',
     patterns: [
-      /\bcomputer network/i,
-      /\bosi model\b/i,
-      /\btcp\/ip\b/i,
-      /\bsubnet/i,
-      /\bipv4\b|\bipv6\b/i,
-      /\brouting protocol/i,
-      /\bpacket switching\b/i,
-      /\bccna\b/i,
+      /\bcomputer network/i, /\bosi model\b/i, /\btcp\/ip\b/i, /\bsubnet/i,
+      /\bipv4\b|\bipv6\b/i, /\brouting protocol/i, /\bpacket switching\b/i, /\bccna\b/i,
     ],
   },
   {
     id: 'operating_systems',
     label: 'Operating Systems',
     patterns: [
-      /\boperating system/i,
-      /\bcpu scheduling\b/i,
-      /\bdeadlock/i,
-      /\bbanker'?s algorithm\b/i,
-      /\bvirtual memory\b/i,
-      /\bpaging\b/i,
-      /\bsemaphore\b/i,
+      /\boperating system/i, /\bcpu scheduling\b/i, /\bdeadlock/i,
+      /\bbanker'?s algorithm\b/i, /\bvirtual memory\b/i, /\bpaging\b/i, /\bsemaphore\b/i,
     ],
   },
   {
     id: 'fitness_health',
     label: 'Fitness & Health',
     patterns: [
-      /\bhypertrophy\b/i,
-      /\bexercise physiology\b/i,
-      /\bbiomechanics\b/i,
-      /\bworkout\b/i,
-      /\bstrength training\b/i,
-      /\bmacronutrient/i,
+      /\bhypertrophy\b/i, /\bexercise physiology\b/i, /\bbiomechanics\b/i,
+      /\bworkout\b/i, /\bstrength training\b/i, /\bmacronutrient/i,
     ],
   },
 ];
@@ -412,6 +299,11 @@ export function detectDomains(text: string): DomainId[] {
   return matched;
 }
 
+export function getDomainLabel(domainId?: DomainId): string {
+  if (!domainId) return 'General Education';
+  return DOMAIN_DEFINITIONS.find((d) => d.id === domainId)?.label || domainId;
+}
+
 export function hasSubjectConflict(
   courseText: string,
   videoText: string
@@ -420,7 +312,6 @@ export function hasSubjectConflict(
   const videoDomains = detectDomains(videoText);
 
   if (courseDomains.length === 0 || videoDomains.length === 0) {
-    // Still check explicit Java vs JavaScript trap even when one side only says "Java"
     const cLower = courseText.toLowerCase();
     const vLower = videoText.toLowerCase();
     const courseIsJs = /\bjavascript\b|\bjs\b/.test(cLower) && !/\bjava\b(?!script)/.test(cLower);
@@ -442,13 +333,11 @@ export function hasSubjectConflict(
     return { hasConflict: false };
   }
 
-  // If ANY domain matches directly, check whether video has an unrelated dominant incompatible domain
   const directOverlap = videoDomains.some((vd) => courseDomains.includes(vd));
   if (directOverlap) {
     return { hasConflict: false };
   }
 
-  // Check compatibility matrix
   const isCompatible = videoDomains.some((vd) =>
     courseDomains.some((cd) => {
       const cDef = DOMAIN_DEFINITIONS.find((d) => d.id === cd);
@@ -463,16 +352,12 @@ export function hasSubjectConflict(
     return { hasConflict: false };
   }
 
-  const courseLabel =
-    DOMAIN_DEFINITIONS.find((d) => d.id === courseDomains[0])?.label ||
-    courseDomains[0];
-  const videoLabel =
-    DOMAIN_DEFINITIONS.find((d) => d.id === videoDomains[0])?.label ||
-    videoDomains[0];
+  const courseLabel = getDomainLabel(courseDomains[0]);
+  const videoLabel = getDomainLabel(videoDomains[0]);
 
   return {
     hasConflict: true,
-    reason: `Subject mismatch: video belongs to "${videoLabel}" rather than "${courseLabel}".`,
+    reason: `Subject mismatch: video content belongs to "${videoLabel}" rather than "${courseLabel}".`,
   };
 }
 
@@ -501,7 +386,6 @@ export function parseDurationToMinutes(durationStr: string): {
 } {
   if (!durationStr) return { formatted: '0:00', minutes: 0 };
 
-  // ISO 8601 (PT1H15M30S)
   if (durationStr.startsWith('PT')) {
     const match = durationStr.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
     if (!match) return { formatted: '0:00', minutes: 0 };
@@ -516,7 +400,6 @@ export function parseDurationToMinutes(durationStr: string): {
     return { formatted, minutes: totalMins };
   }
 
-  // Colon format (HH:MM:SS or MM:SS)
   if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(durationStr.trim())) {
     const parts = durationStr.trim().split(':').map((n) => parseInt(n, 10));
     if (parts.length === 3) {
@@ -629,7 +512,6 @@ async function fetchWithTimeoutAndRetry(
         return response;
       }
 
-      // Retry transient 429 or 5xx responses
       if ((response.status === 429 || response.status >= 500) && attempt < maxRetries) {
         await sleep(700 * Math.pow(2, attempt));
         continue;
@@ -675,7 +557,6 @@ export function generateChapterSearchQueries(context: ChapterVideoContext): stri
 
   const queries: string[] = [];
 
-  // 1. Use suggestedSearchQuery only if it actually references distinct chapter terms (not generic)
   if (context.suggestedSearchQuery && context.suggestedSearchQuery.trim().length > 6) {
     const sq = context.suggestedSearchQuery.trim();
     const sqLower = sq.toLowerCase();
@@ -687,7 +568,6 @@ export function generateChapterSearchQueries(context: ChapterVideoContext): stri
     }
   }
 
-  // 2. Primary focused query combining Course Topic + Specific Chapter
   const chapterLower = cleanChapter.toLowerCase();
   const chapterAlreadyContainsTopic =
     topicTokens.length > 0 &&
@@ -707,7 +587,6 @@ export function generateChapterSearchQueries(context: ChapterVideoContext): stri
     }
   }
 
-  // 3. Secondary specific query using concepts/subtopics or alternative educational phrasing
   const topConcepts = (context.importantConcepts || context.subtopics || [])
     .map((c) => cleanChapterHeading(c))
     .filter((c) => c.length > 2)
@@ -761,7 +640,6 @@ async function verifyYouTubeEmbeddableViaOEmbed(
       author: data?.author_name,
     };
   } catch {
-    // Do not reject on transient oEmbed timeout; only reject explicit 401/403/404 from YouTube
     return { embeddable: true };
   }
 }
@@ -783,7 +661,7 @@ async function searchViaYouTubeDataApi(
         errDetail = errJson.error.message;
       }
     } catch {
-      // ignore parse failure
+      // ignore
     }
     throw new YouTubeSearchError(errDetail, searchRes.status, false);
   }
@@ -816,10 +694,12 @@ async function searchViaYouTubeDataApi(
 
   return detailsItems.map((v: any): RawYouTubeCandidate => {
     const dur = parseDurationToMinutes(v?.contentDetails?.duration || '');
+    const description = String(v?.snippet?.description || '');
+    const categoryId = v?.snippet?.categoryId ? String(v.snippet.categoryId) : undefined;
     return {
       id: String(v.id || ''),
       title: String(v?.snippet?.title || ''),
-      description: String(v?.snippet?.description || ''),
+      description,
       channel: String(v?.snippet?.channelTitle || ''),
       duration: dur.formatted,
       durationMinutes: dur.minutes,
@@ -832,6 +712,9 @@ async function searchViaYouTubeDataApi(
         v?.status?.embeddable !== false &&
         v?.status?.privacyStatus !== 'private',
       tags: Array.isArray(v?.snippet?.tags) ? v.snippet.tags : [],
+      categoryId,
+      categoryName: getYouTubeCategoryName(categoryId),
+      timestamps: parseTimestampsFromDescription(description),
       defaultAudioLanguage: v?.snippet?.defaultAudioLanguage || v?.snippet?.defaultLanguage,
       source: 'youtube_api',
     };
@@ -1014,7 +897,6 @@ export function validateVideoMetadata(
     return { valid: false, reason: 'Insufficient channel metadata for verification.' };
   }
 
-  // Reject videos with insufficient combined metadata (e.g., cryptic short title and no description)
   if (title.split(/\s+/).length < 2 && desc.length < 15) {
     return { valid: false, reason: 'Insufficient video title/description metadata for reliable verification.' };
   }
@@ -1051,8 +933,27 @@ export function validateVideoMetadata(
 }
 
 // ---------------------------------------------------------------------------
-// Stage 3: Deterministic + AI-Powered Relevance Evaluation
+// Stage 3: Multi-Stage Weighted Content & Relevance Evaluation
 // ---------------------------------------------------------------------------
+// Weighted Score Breakdown (0 - 100):
+//   - Transcript / Content Relevance: 50% (0 - 50)
+//   - Chapter-Topic Relevance:       25% (0 - 25)
+//   - Metadata Relevance:            15% (0 - 15)
+//   - Educational Suitability:       10% (0 - 10)
+// ---------------------------------------------------------------------------
+
+const SEMANTIC_EQUIVALENTS: Record<string, string[]> = {
+  '1nf': ['first normal form', 'atomic columns', 'repeating groups'],
+  '2nf': ['second normal form', 'partial dependenc'],
+  '3nf': ['third normal form', 'transitive dependenc'],
+  'bcnf': ['boyce-codd', 'boyce codd'],
+  'seo': ['search engine optimization', 'on-page', 'backlink'],
+  'dbms': ['database management', 'relational database'],
+  'bst': ['binary search tree', 'inorder traversal'],
+  'ml': ['machine learning'],
+  'oop': ['object-oriented', 'object oriented'],
+  'dsa': ['data structure', 'algorithm'],
+};
 
 function stemToken(t: string): string {
   if (t.length <= 3) return t;
@@ -1062,6 +963,10 @@ function stemToken(t: string): string {
 function tokenMatchesText(token: string, textLower: string): boolean {
   if (!token) return false;
   if (textLower.includes(token)) return true;
+  const aliases = SEMANTIC_EQUIVALENTS[token];
+  if (aliases && aliases.some((alias) => textLower.includes(alias))) {
+    return true;
+  }
   const stem = stemToken(token);
   return stem.length >= 3 && textLower.includes(stem);
 }
@@ -1074,65 +979,202 @@ export function evaluateVideoRelevanceDeterministic(
   const titleLower = (candidate.title || '').toLowerCase();
   const descLower = (candidate.description || '').toLowerCase();
   const channelLower = (candidate.channel || '').toLowerCase();
-  const combinedVideoText = `${titleLower} ${descLower} ${channelLower}`;
+  const tagsLower = (candidate.tags || []).join(' ').toLowerCase();
+  const timestampsText = (candidate.timestamps || []).map((t) => t.label).join(' ').toLowerCase();
+  const transcriptText = (candidate.transcriptText || '').trim();
+  const transcriptLower = transcriptText.toLowerCase();
+
+  // Explicitly know whether transcript was genuinely analyzed or unavailable
+  const transcriptAvailable =
+    candidate.transcriptAvailable === true || transcriptText.length >= 25;
+  const analysisStatus: VideoAnalysisStatus = transcriptAvailable
+    ? 'complete'
+    : 'incomplete_no_transcript';
+
+  const metadataCorpus = `${titleLower} ${descLower} ${channelLower} ${tagsLower} ${timestampsText}`;
+  const fullContentCorpus = transcriptAvailable
+    ? `${transcriptLower} ${metadataCorpus}`
+    : metadataCorpus;
 
   const cleanChapter = cleanChapterHeading(context.chapterTitle);
-  const courseContextText = `${context.courseTopic} ${context.category} ${cleanChapter}`;
+  const courseContextText = [
+    context.courseTopic,
+    context.category,
+    cleanChapter,
+    context.chapterDescription || '',
+    ...(context.learningObjectives || []),
+    ...(context.importantConcepts || []),
+    context.chapterMaterial || '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
-  // 1. Hard Cross-Subject Conflict Guard
-  const conflict = hasSubjectConflict(courseContextText, `${candidate.title} ${candidate.description}`);
-  if (conflict.hasConflict) {
+  // Determine detected subject domain accurately:
+  // Prioritize transcript > video title > course-aligned metadata (avoids channel promo links in description footers overriding the real subject)
+  const courseDomains = detectDomains(courseContextText);
+  const detectedTranscriptDomains = transcriptAvailable ? detectDomains(transcriptText) : [];
+  const detectedTitleDomains = detectDomains(candidate.title || '');
+  const detectedMetaDomains = detectDomains(`${candidate.title} ${candidate.description} ${tagsLower}`);
+
+  const pickBestDomain = (domains: DomainId[]): DomainId | undefined => {
+    if (domains.length === 0) return undefined;
+    const courseAligned = domains.find((d) => courseDomains.includes(d));
+    return courseAligned || domains[0];
+  };
+
+  const primaryDetectedDomain =
+    pickBestDomain(detectedTranscriptDomains) ||
+    pickBestDomain(detectedTitleDomains) ||
+    pickBestDomain(detectedMetaDomains);
+  const detectedSubject = primaryDetectedDomain
+    ? getDomainLabel(primaryDetectedDomain)
+    : context.courseTopic;
+
+  // Stage A/B Check 1: Misleading Title Detection (matching title, unrelated transcript)
+  if (transcriptAvailable) {
+    const misleadingCheck = detectMisleadingTitle(
+      candidate.title,
+      transcriptText,
+      detectDomains,
+      hasSubjectConflict
+    );
+    if (misleadingCheck.misleading) {
+      return {
+        isRelevant: false,
+        courseTopic: context.courseTopic,
+        chapter: context.chapterTitle,
+        videoTitle: candidate.title,
+        relevanceScore: 18,
+        classification: 'Reject',
+        reason: misleadingCheck.reason || 'Video title does not match actual spoken transcript content.',
+        detectedSubject,
+        mainTopics: extractConceptsFromTranscript(transcriptText, 5),
+        conceptsExplained: extractConceptsFromTranscript(transcriptText, 6),
+        shortSummary: buildTranscriptSummary(transcriptText),
+        transcriptAvailable: true,
+        analysisStatus: 'complete',
+        misleadingTitleDetected: true,
+        relevanceBreakdown: {
+          transcriptContentScore: 0,
+          chapterTopicScore: 6,
+          metadataScore: 8,
+          educationalSuitabilityScore: 4,
+        },
+        hasConflict: true,
+        ceilingScore: 25,
+      };
+    }
+
+    // Also guard against course context vs actual transcript conflict
+    const transcriptConflict = hasSubjectConflict(courseContextText, transcriptText);
+    if (transcriptConflict.hasConflict) {
+      return {
+        isRelevant: false,
+        courseTopic: context.courseTopic,
+        chapter: context.chapterTitle,
+        videoTitle: candidate.title,
+        relevanceScore: 16,
+        classification: 'Reject',
+        reason: transcriptConflict.reason || 'Actual spoken transcript covers an unrelated subject.',
+        detectedSubject,
+        mainTopics: extractConceptsFromTranscript(transcriptText, 5),
+        conceptsExplained: extractConceptsFromTranscript(transcriptText, 6),
+        shortSummary: buildTranscriptSummary(transcriptText),
+        transcriptAvailable: true,
+        analysisStatus: 'complete',
+        misleadingTitleDetected: detectedMetaDomains.some((d) => detectDomains(courseContextText).includes(d)),
+        relevanceBreakdown: {
+          transcriptContentScore: 0,
+          chapterTopicScore: 5,
+          metadataScore: 7,
+          educationalSuitabilityScore: 4,
+        },
+        hasConflict: true,
+        ceilingScore: 22,
+      };
+    }
+  }
+
+  // Stage A Check 2: Hard Cross-Subject Conflict Guard on Metadata
+  const metaConflict = hasSubjectConflict(
+    courseContextText,
+    `${candidate.title} ${candidate.description} ${tagsLower}`
+  );
+  if (metaConflict.hasConflict) {
     return {
       isRelevant: false,
       courseTopic: context.courseTopic,
       chapter: context.chapterTitle,
       videoTitle: candidate.title,
       relevanceScore: 15,
-      reason: conflict.reason || 'Video discusses an unrelated subject.',
+      classification: 'Reject',
+      reason: metaConflict.reason || 'Video discusses an unrelated subject.',
+      detectedSubject,
+      mainTopics: candidate.tags?.slice(0, 5) || [],
+      transcriptAvailable,
+      analysisStatus,
+      misleadingTitleDetected: false,
+      relevanceBreakdown: {
+        transcriptContentScore: 0,
+        chapterTopicScore: 4,
+        metadataScore: 6,
+        educationalSuitabilityScore: 5,
+      },
       hasConflict: true,
       ceilingScore: 20,
     };
   }
 
-  // 2. Topic & Chapter Token Matching
+  // Stage D: Semantic Matching Tokens across Course, Chapter, Objectives & Chapter Material
   const topicTokens = Array.from(new Set(tokenizeMeaningful(context.courseTopic)));
   const chapterTokens = Array.from(
     new Set(
       tokenizeMeaningful(
-        `${cleanChapter} ${(context.importantConcepts || []).join(' ')}`
+        `${cleanChapter} ${(context.importantConcepts || []).join(' ')} ${(context.learningObjectives || []).join(' ')}`
       )
     )
   );
+  const materialTokens = Array.from(
+    new Set(tokenizeMeaningful(context.chapterMaterial || context.chapterDescription || ''))
+  ).slice(0, 14);
 
-  const topicHits = topicTokens.filter((t) => tokenMatchesText(t, combinedVideoText));
+  const allSemanticTokens = Array.from(new Set([...chapterTokens, ...materialTokens]));
+  const topicHits = topicTokens.filter((t) => tokenMatchesText(t, fullContentCorpus));
   const chapterTitleHits = chapterTokens.filter((t) => tokenMatchesText(t, titleLower));
-  const chapterAnyHits = chapterTokens.filter((t) => tokenMatchesText(t, combinedVideoText));
+  const chapterAnyHits = chapterTokens.filter((t) => tokenMatchesText(t, fullContentCorpus));
 
-  const topicRatio = topicTokens.length > 0 ? topicHits.length / topicTokens.length : 1;
-  const chapterRatio =
-    chapterTokens.length > 0 ? chapterAnyHits.length / chapterTokens.length : topicRatio;
-
-  // Reject if neither topic nor specific chapter tokens appear
   if (topicHits.length === 0 && chapterAnyHits.length === 0) {
     return {
       isRelevant: false,
       courseTopic: context.courseTopic,
       chapter: context.chapterTitle,
       videoTitle: candidate.title,
-      relevanceScore: 20,
-      reason: `Video title and description do not mention "${context.courseTopic}" or "${cleanChapter}".`,
+      relevanceScore: 22,
+      classification: 'Reject',
+      reason: `Video content does not cover "${context.courseTopic}" or "${cleanChapter}".`,
+      detectedSubject,
+      transcriptAvailable,
+      analysisStatus,
+      misleadingTitleDetected: false,
+      relevanceBreakdown: {
+        transcriptContentScore: 0,
+        chapterTopicScore: 6,
+        metadataScore: 8,
+        educationalSuitabilityScore: 8,
+      },
       hasConflict: false,
-      ceilingScore: 30,
+      ceilingScore: 35,
     };
   }
 
-  // If the chapter has specific non-generic terms (e.g. "SEO", "Email Marketing", "Neural Networks"),
-  // require at least one specific chapter concept to appear!
-  const specificChapterTokens = chapterTokens.filter((t) => !topicTokens.includes(t));
+  // Enforce chapter-specific coverage (not just broad course intro)
+  const specificChapterTokens = tokenizeMeaningful(cleanChapter).filter(
+    (t) => !topicTokens.includes(t)
+  );
   let specificTitleMatchesCount = 0;
   if (specificChapterTokens.length > 0) {
     const specificMatches = specificChapterTokens.filter((t) =>
-      tokenMatchesText(t, combinedVideoText)
+      tokenMatchesText(t, fullContentCorpus)
     );
     specificTitleMatchesCount = specificChapterTokens.filter((t) =>
       tokenMatchesText(t, titleLower)
@@ -1143,39 +1185,91 @@ export function evaluateVideoRelevanceDeterministic(
         courseTopic: context.courseTopic,
         chapter: context.chapterTitle,
         videoTitle: candidate.title,
-        relevanceScore: 52,
+        relevanceScore: 48,
+        classification: 'Reject',
         reason: `Video discusses "${context.courseTopic}" generally but does not cover the specific chapter "${cleanChapter}".`,
+        detectedSubject,
+        transcriptAvailable,
+        analysisStatus,
+        misleadingTitleDetected: false,
+        relevanceBreakdown: {
+          transcriptContentScore: transcriptAvailable ? 14 : 8,
+          chapterTopicScore: 14,
+          metadataScore: 12,
+          educationalSuitabilityScore: 10,
+        },
         hasConflict: false,
-        ceilingScore: 60,
+        ceilingScore: 58,
       };
     }
   } else {
     specificTitleMatchesCount = chapterTitleHits.length;
   }
 
-  // 3. Weighted Score Breakdown (0 - 100)
-  let score = 0;
-
-  // Main Topic Alignment (up to 35 pts)
-  // Note: If chapter-specific match is very strong in a sub-topic (e.g. "SEO" under "Digital Marketing"),
-  // give domain-aligned credit when topic is implied by confirmed domain match.
-  const courseDomains = detectDomains(courseContextText);
-  const videoDomains = detectDomains(`${candidate.title} ${candidate.description}`);
+  // -------------------------------------------------------------------------
+  // Exact Weighted Score Calculation (50% Transcript/Content + 25% Chapter + 15% Meta + 10% Edu)
+  // -------------------------------------------------------------------------
+  const videoDomains = detectDomains(fullContentCorpus);
   const domainMatches =
     courseDomains.length > 0 && videoDomains.some((d) => courseDomains.includes(d));
 
+  const topicRatio = topicTokens.length > 0 ? topicHits.length / topicTokens.length : 1;
   const effectiveTopicRatio = domainMatches
-    ? Math.max(topicRatio, chapterTitleHits.length >= 1 ? 0.9 : 0.78)
+    ? Math.max(topicRatio, chapterTitleHits.length >= 1 ? 0.92 : 0.8)
     : topicRatio;
-  score += Math.round(effectiveTopicRatio * 35);
 
-  // Chapter Alignment (up to 40 pts: title hits weighted higher than description-only hits)
+  // 1. Transcript / Actual Content Score (0 - 50)
+  let transcriptContentScore = 0;
+  let transcriptConcepts: string[] = [];
+  if (transcriptAvailable) {
+    transcriptConcepts = extractConceptsFromTranscript(transcriptText, 8);
+    const semanticTarget = allSemanticTokens.length > 0 ? allSemanticTokens : topicTokens;
+    const transcriptSemanticHits = semanticTarget.filter((t) =>
+      tokenMatchesText(t, transcriptLower)
+    );
+    const transcriptChapterHits = specificChapterTokens.filter((t) =>
+      tokenMatchesText(t, transcriptLower)
+    );
+    const semanticRatio =
+      semanticTarget.length > 0
+        ? transcriptSemanticHits.length / Math.min(semanticTarget.length, 6)
+        : 0.7;
+    const chapterBonusRatio =
+      specificChapterTokens.length > 0
+        ? transcriptChapterHits.length / specificChapterTokens.length
+        : effectiveTopicRatio;
+
+    // Require genuine transcript overlap; if transcript barely mentions the chapter despite long text, score stays low
+    const blendedTranscriptRatio = Math.min(
+      1,
+      semanticRatio * 0.55 + chapterBonusRatio * 0.45 + (domainMatches ? 0.1 : 0)
+    );
+    transcriptContentScore = Math.round(blendedTranscriptRatio * 50);
+
+    if (transcriptSemanticHits.length === 0 && transcriptText.length >= 100) {
+      transcriptContentScore = Math.min(transcriptContentScore, 12);
+    }
+  } else {
+    // NO TRANSCRIPT AVAILABLE: Incomplete analysis!
+    // Never award full 50/50 transcript points without reading a transcript.
+    // Assign conservative metadata-inferred content proxy (max 32/50) while hard-capping total score <= 78 (never 85+ Highly Relevant!).
+    const descSemanticHits = allSemanticTokens.filter((t) => tokenMatchesText(t, descLower));
+    const descCoverage =
+      allSemanticTokens.length > 0
+        ? Math.min(1, descSemanticHits.length / Math.min(allSemanticTokens.length, 4))
+        : 0.6;
+    const richMetaFactor =
+      (candidate.description.length >= 30 ? 0.5 : 0.25) +
+      (timestampsText.length > 0 ? 0.2 : 0) +
+      descCoverage * 0.3;
+    transcriptContentScore = Math.round(Math.min(32, 16 + richMetaFactor * 16));
+  }
+
+  // 2. Chapter-Topic Relevance (0 - 25)
+  let chapterTopicScore = 0;
   if (chapterTokens.length > 0) {
     const rawTitleWeight = chapterTitleHits.length / chapterTokens.length;
     const rawCombinedWeight = chapterAnyHits.length / chapterTokens.length;
-
-    // Normalize compound chapter titles (e.g. "Google Ads and PPC Advertising", "Search Engine Optimization (SEO)")
-    // when >= 2 meaningful tokens AND >= 1 specific chapter concept appear in the video title.
     const canNormalizeCompound =
       chapterTokens.length >= 3 &&
       chapterTitleHits.length >= 2 &&
@@ -1188,52 +1282,94 @@ export function evaluateVideoRelevanceDeterministic(
       ? Math.max(rawCombinedWeight, Math.min(0.95, chapterAnyHits.length / 2.3))
       : rawCombinedWeight;
 
-    const blendedChapterRatio = Math.min(1, titleWeight * 0.65 + combinedWeight * 0.45);
-    score += Math.round(blendedChapterRatio * 40);
+    const chapterRatio = Math.min(1, titleWeight * 0.55 + combinedWeight * 0.45);
+    chapterTopicScore = Math.round(
+      (chapterRatio * 0.7 + effectiveTopicRatio * 0.3) * 25
+    );
   } else {
-    score += Math.round(effectiveTopicRatio * 36);
+    chapterTopicScore = Math.round(effectiveTopicRatio * 23);
   }
 
-  // Educational Quality Signals (up to 15 pts)
+  // 3. Metadata Relevance (0 - 15): title (topic OR specific chapter), description, tags, category, timestamps
+  const topicTitleCov =
+    topicTokens.length > 0
+      ? Math.min(1, topicTokens.filter((t) => tokenMatchesText(t, titleLower)).length / topicTokens.length)
+      : 0.7;
+  const chapterTitleCov =
+    specificChapterTokens.length > 0
+      ? Math.min(1, specificChapterTokens.filter((t) => tokenMatchesText(t, titleLower)).length / Math.min(specificChapterTokens.length, 3))
+      : topicTitleCov;
+  const titleCoverage = domainMatches ? Math.max(topicTitleCov, chapterTitleCov * 0.9) : topicTitleCov;
+
+  const hasDesc = (candidate.description || '').trim().length >= 25;
+  const hasEduCategory =
+    candidate.categoryId === '27' ||
+    candidate.categoryId === '28' ||
+    /education|science|technology/i.test(candidate.categoryName || '');
+  const hasTagsOverlap = (candidate.tags || []).some((tag) =>
+    allSemanticTokens.some((tok) => tag.toLowerCase().includes(tok))
+  );
+
+  let metadataScore = Math.round(titleCoverage * 6 + (domainMatches ? 4 : 1));
+  if (hasDesc) metadataScore += 2;
+  if (hasEduCategory || (candidate.timestamps && candidate.timestamps.length > 0)) metadataScore += 2;
+  if (hasTagsOverlap) metadataScore += 1;
+  metadataScore = Math.max(0, Math.min(15, metadataScore));
+
+  // 4. Educational Suitability (0 - 10): edu signals + lecture duration
   const eduSignals = [
-    'tutorial',
-    'course',
-    'explained',
-    'lecture',
-    'guide',
-    'learn',
-    'masterclass',
-    'crash course',
-    'for beginners',
-    'how to',
-    'walkthrough',
-    'lesson',
-    'fundamentals',
-    'programming',
-    'step by step',
-    'training',
+    'tutorial', 'course', 'explained', 'lecture', 'guide', 'learn',
+    'masterclass', 'crash course', 'for beginners', 'how to', 'walkthrough',
+    'lesson', 'fundamentals', 'programming', 'step by step', 'training',
   ];
-  const eduMatches = eduSignals.filter((s) => combinedVideoText.includes(s)).length;
-  score += eduMatches >= 2 ? 15 : eduMatches === 1 ? 11 : 5;
-
-  // Duration & Metadata Completeness (up to 10 pts)
+  const eduMatches = eduSignals.filter((s) => metadataCorpus.includes(s)).length;
+  let educationalSuitabilityScore = eduMatches >= 2 ? 5 : eduMatches === 1 ? 4 : 2;
   if (candidate.durationMinutes >= 5 && candidate.durationMinutes <= 90) {
-    score += 10;
+    educationalSuitabilityScore += 5;
   } else if (candidate.durationMinutes > 90 && candidate.durationMinutes <= 180) {
-    score += 7;
+    educationalSuitabilityScore += 4;
   } else if (candidate.durationMinutes >= 2) {
-    score += 6;
+    educationalSuitabilityScore += 3;
   } else {
-    // Duration unknown (e.g. partial metadata)
-    score += candidate.description.length >= 20 ? 7 : 4;
+    educationalSuitabilityScore += candidate.description.length >= 20 ? 3 : 2;
+  }
+  educationalSuitabilityScore = Math.min(10, educationalSuitabilityScore);
+
+  let totalScore =
+    transcriptContentScore +
+    chapterTopicScore +
+    metadataScore +
+    educationalSuitabilityScore;
+
+  // Enforce strict cap when transcript is NOT available:
+  // Never pretend high confidence (>= 85) without transcript content verification!
+  const ceilingScore = transcriptAvailable ? 100 : 78;
+  if (!transcriptAvailable) {
+    totalScore = Math.min(totalScore, ceilingScore);
   }
 
-  const clampedScore = Math.max(0, Math.min(100, Math.round(score)));
+  const clampedScore = Math.max(0, Math.min(100, Math.round(totalScore)));
+  const classification = classifyRelevanceScore(clampedScore);
   const isRelevant = clampedScore >= threshold;
 
-  const reason = isRelevant
-    ? `Directly covers "${cleanChapter}" in ${context.courseTopic} (${chapterAnyHits.slice(0, 3).join(', ') || topicHits.slice(0, 3).join(', ')}) with clear educational framing.`
+  const matchedTopics = (transcriptConcepts.length > 0
+    ? transcriptConcepts
+    : chapterAnyHits.length > 0
+    ? chapterAnyHits
+    : topicHits
+  ).slice(0, 5);
+
+  const shortSummary = transcriptAvailable
+    ? buildTranscriptSummary(transcriptText)
+    : undefined;
+
+  const baseReason = isRelevant
+    ? `Covers "${cleanChapter}" in ${context.courseTopic} (${matchedTopics.slice(0, 3).join(', ') || context.courseTopic}) with ${classification.toLowerCase()} alignment.`
     : `Insufficient alignment with chapter "${cleanChapter}" in ${context.courseTopic} (score ${clampedScore}/${threshold} required).`;
+
+  const reason = transcriptAvailable
+    ? `${baseReason} Verified via transcript and metadata analysis.`
+    : `${baseReason} Note: Transcript unavailable — incomplete analysis based on metadata only.`;
 
   return {
     isRelevant,
@@ -1241,9 +1377,27 @@ export function evaluateVideoRelevanceDeterministic(
     chapter: context.chapterTitle,
     videoTitle: candidate.title,
     relevanceScore: clampedScore,
+    classification,
     reason,
+    detectedSubject,
+    mainTopics: matchedTopics,
+    conceptsExplained: matchedTopics,
+    educationalLevel: context.difficulty || 'Intermediate',
+    learningObjectivesCovered: (context.learningObjectives || []).filter((obj) =>
+      tokenizeMeaningful(obj).some((tok) => tokenMatchesText(tok, fullContentCorpus))
+    ),
+    shortSummary,
+    transcriptAvailable,
+    analysisStatus,
+    misleadingTitleDetected: false,
+    relevanceBreakdown: {
+      transcriptContentScore,
+      chapterTopicScore,
+      metadataScore,
+      educationalSuitabilityScore,
+    },
     hasConflict: false,
-    ceilingScore: 100,
+    ceilingScore,
   };
 }
 
@@ -1284,7 +1438,6 @@ export function isGeminiModelOnCooldown(model = 'gemini-4-hydrogen'): boolean {
 }
 
 export function markGeminiModelCooldown(model: string, err?: unknown): void {
-  // Default 30-minute cooldown so free-tier quota errors are not retried on every request
   let cooldownMs = 30 * 60 * 1000;
   const msg = String((err as any)?.message || '');
   const retryMatch = msg.match(/"retryDelay"\s*:\s*"(\d+)s"/);
@@ -1317,35 +1470,40 @@ export async function evaluateVideosWithGemini(
     return results;
   }
 
-  const candidatePayload = candidates.map((c) => ({
-    videoId: c.id,
-    title: c.title,
-    channel: c.channel,
-    duration: c.duration || 'Unknown',
-    description: (c.description || '').slice(0, 400),
-  }));
+  const candidatePayload = candidates.map((c) => {
+    const chunks = c.transcriptText ? chunkTranscript(c.transcriptText, 1200).slice(0, 2) : [];
+    return {
+      videoId: c.id,
+      title: c.title,
+      channel: c.channel,
+      duration: c.duration || 'Unknown',
+      category: c.categoryName || 'Unknown',
+      tags: (c.tags || []).slice(0, 8),
+      timestamps: (c.timestamps || []).slice(0, 6),
+      description: (c.description || '').slice(0, 400),
+      transcriptAvailable: Boolean(c.transcriptAvailable || (c.transcriptText && c.transcriptText.length >= 25)),
+      transcriptExcerpts: chunks.map((ch) => ch.text),
+    };
+  });
 
-  const prompt = `You are a strict academic curriculum auditor evaluating YouTube video candidates for an online course.
+  const prompt = `You are a strict academic curriculum auditor evaluating YouTube video candidates for a specific course chapter.
 
 Course Topic: "${context.courseTopic}"
 Course Category: "${context.category}"
 Target Chapter: "${context.chapterTitle}"
 ${context.chapterDescription ? `Chapter Description: "${context.chapterDescription}"` : ''}
+${context.learningObjectives?.length ? `Learning Objectives: ${context.learningObjectives.join('; ')}` : ''}
+${context.chapterMaterial ? `Chapter Material Excerpt: "${context.chapterMaterial.slice(0, 600)}"` : ''}
 ${context.difficulty ? `Target Difficulty: "${context.difficulty}"` : ''}
 
-STRICT EVALUATION CRITERIA (DO NOT BE LENIENT):
-1. Main topic relevance: Must genuinely teach "${context.courseTopic}", not a different field.
-2. Chapter relevance: Must directly teach "${context.chapterTitle}", not just an unrelated subtopic.
-3. Title & description relevance: Reject clickbait, vague titles, or videos with insufficient metadata.
-4. Keyword-overlap trap: REJECT videos that share a generic word (like "Algorithms", "Analytics", "Introduction", "Design", "Java", "Search") while teaching a completely unrelated subject (e.g., reject C Programming for Digital Marketing, reject JavaScript for Java, reject Computer Networks for Neural Networks).
-5. Educational value: Prefer structured tutorials, lectures, and practical walkthroughs over vlogs, shorts, promos, or entertainment.
-6. Scoring calibration:
-   - 90-100: Exceptional direct match for both "${context.courseTopic}" and "${context.chapterTitle}".
-   - 80-89: Strong educational tutorial covering "${context.chapterTitle}" in "${context.courseTopic}".
-   - 50-79: Partially related or too generic / wrong chapter (set isRelevant: false).
-   - 0-49: Unrelated subject or keyword trap (MUST set isRelevant: false).
+EVALUATION CRITERIA:
+1. Inspect ACTUAL transcript excerpts (when transcriptAvailable is true) FIRST, not just the title! Reject videos whose title looks related but whose transcript covers another subject (misleading title).
+2. If transcriptAvailable is false, mark analysis as incomplete in reason and DO NOT assign scores above 78.
+3. Weighting: Actual transcript/content relevance (50%), Chapter-topic relevance (25%), Metadata relevance (15%), Educational suitability (10%).
+4. Reject keyword traps (e.g., C programming for Digital Marketing, JavaScript for Java, Computer Networks for Neural Networks).
+5. Classification: 85-100 Highly relevant | 70-84 Relevant | 50-69 Needs review | <50 Reject.
 
-Evaluate each candidate video below and return a JSON array with one entry per candidate:
+Evaluate each candidate and return a JSON array:
 ${JSON.stringify(candidatePayload, null, 2)}`;
 
   let lastErr: unknown = null;
@@ -1357,7 +1515,7 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
           contents: prompt,
           config: {
             systemInstruction:
-              'You are a strict educational content evaluator. Reject unrelated subjects and shallow keyword matches. Output valid JSON matching the schema.',
+              'You are a strict educational video content auditor. Analyze transcripts and metadata honestly; never give high scores without transcript verification. Output valid JSON matching the schema.',
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
             responseSchema: {
@@ -1371,6 +1529,12 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
                   chapter: { type: Type.STRING },
                   videoTitle: { type: Type.STRING },
                   relevanceScore: { type: Type.INTEGER },
+                  detectedSubject: { type: Type.STRING },
+                  mainTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  conceptsExplained: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  educationalLevel: { type: Type.STRING },
+                  learningObjectivesCovered: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  shortSummary: { type: Type.STRING },
                   reason: { type: Type.STRING },
                 },
                 required: [
@@ -1399,16 +1563,38 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
 
       for (const item of parsed) {
         if (!item || typeof item.videoId !== 'string') continue;
-        const score =
+        const candidate = candidates.find((c) => c.id === item.videoId);
+        const hasTranscript = Boolean(
+          candidate?.transcriptAvailable ||
+            (candidate?.transcriptText && candidate.transcriptText.length >= 25)
+        );
+        let score =
           typeof item.relevanceScore === 'number' && Number.isFinite(item.relevanceScore)
             ? Math.max(0, Math.min(100, Math.round(item.relevanceScore)))
             : 0;
+        if (!hasTranscript) {
+          score = Math.min(score, 78);
+        }
+
         results.set(item.videoId, {
-          isRelevant: Boolean(item.isRelevant),
+          isRelevant: Boolean(item.isRelevant) && score >= 70,
           courseTopic: String(item.courseTopic || context.courseTopic),
           chapter: String(item.chapter || context.chapterTitle),
-          videoTitle: String(item.videoTitle || ''),
+          videoTitle: String(item.videoTitle || candidate?.title || ''),
           relevanceScore: score,
+          classification: classifyRelevanceScore(score),
+          detectedSubject: item.detectedSubject ? String(item.detectedSubject) : undefined,
+          mainTopics: Array.isArray(item.mainTopics) ? item.mainTopics.map(String) : undefined,
+          conceptsExplained: Array.isArray(item.conceptsExplained)
+            ? item.conceptsExplained.map(String)
+            : undefined,
+          educationalLevel: item.educationalLevel ? String(item.educationalLevel) : undefined,
+          learningObjectivesCovered: Array.isArray(item.learningObjectivesCovered)
+            ? item.learningObjectivesCovered.map(String)
+            : undefined,
+          shortSummary: item.shortSummary ? String(item.shortSummary) : undefined,
+          transcriptAvailable: hasTranscript,
+          analysisStatus: hasTranscript ? 'complete' : 'incomplete_no_transcript',
           reason: String(item.reason || 'Evaluated by Gemini AI relevance engine.'),
         });
       }
@@ -1417,7 +1603,6 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
     } catch (err: any) {
       lastErr = err;
       if (isGeminiQuotaError(err)) {
-        // Daily/RPM quota exhausted: trip circuit breaker immediately and do NOT retry
         markGeminiModelCooldown(model, err);
         return results;
       }
@@ -1441,6 +1626,82 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
 }
 
 // ---------------------------------------------------------------------------
+// Candidate Enrichment Helper (Stage A/B)
+// ---------------------------------------------------------------------------
+
+async function enrichCandidateWithTranscriptAndMeta(
+  candidate: RawYouTubeCandidate,
+  deps: VideoServiceDependencies
+): Promise<RawYouTubeCandidate> {
+  if (candidate.skipTranscriptFetch || deps.skipTranscriptFetch) {
+    return candidate;
+  }
+
+  if (deps.videoInfoOverride) {
+    const info = await deps.videoInfoOverride(candidate);
+    return {
+      ...candidate,
+      title: info.title || candidate.title,
+      description: info.description || candidate.description,
+      channel: info.channel || candidate.channel,
+      tags: info.tags?.length ? info.tags : candidate.tags,
+      categoryId: info.categoryId || candidate.categoryId,
+      categoryName: info.categoryName || candidate.categoryName,
+      timestamps: info.timestamps?.length ? info.timestamps : candidate.timestamps,
+      transcriptText: info.transcriptText,
+      transcriptAvailable: info.transcriptAvailable,
+    };
+  }
+
+  // If unit tests injected a transcript directly, respect it without live network fetch
+  if (typeof candidate.transcriptText === 'string' || typeof candidate.transcriptAvailable === 'boolean') {
+    const info = await fetchPermittedYouTubeVideoInfo(candidate.id, {
+      existingTitle: candidate.title,
+      existingDescription: candidate.description,
+      existingChannel: candidate.channel,
+      existingTags: candidate.tags,
+      existingCategoryId: candidate.categoryId,
+      existingTranscript: candidate.transcriptText || '',
+    });
+    return {
+      ...candidate,
+      tags: info.tags,
+      categoryName: info.categoryName,
+      timestamps: info.timestamps,
+      transcriptText: info.transcriptText,
+      transcriptAvailable: info.transcriptAvailable,
+    };
+  }
+
+  // Only perform live transcript watch fetch when not using searchOverride unless explicitly enabled
+  if (deps.searchOverride) {
+    return candidate;
+  }
+
+  const info = await fetchPermittedYouTubeVideoInfo(candidate.id, {
+    youtubeApiKey: deps.youtubeApiKey,
+    existingTitle: candidate.title,
+    existingDescription: candidate.description,
+    existingChannel: candidate.channel,
+    existingTags: candidate.tags,
+    existingCategoryId: candidate.categoryId,
+  });
+
+  return {
+    ...candidate,
+    title: info.title || candidate.title,
+    description: info.description || candidate.description,
+    channel: info.channel || candidate.channel,
+    tags: info.tags?.length ? info.tags : candidate.tags,
+    categoryId: info.categoryId || candidate.categoryId,
+    categoryName: info.categoryName || candidate.categoryName,
+    timestamps: info.timestamps?.length ? info.timestamps : candidate.timestamps,
+    transcriptText: info.transcriptText,
+    transcriptAvailable: info.transcriptAvailable,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Stage 4: Complete Chapter Recommendation Pipeline
 // ---------------------------------------------------------------------------
 
@@ -1458,15 +1719,18 @@ export async function recommendVideosForChapter(
 
   const limit = Math.max(1, Math.min(10, context.limit || 4));
   const searchQueries = generateChapterSearchQueries(context);
+  const blockedIds = new Set<string>([
+    ...Array.from(usedVideoIds),
+    ...(context.rejectedVideoIds || []),
+  ]);
 
   const cacheKey = `${context.courseTopic}::${context.category}::${context.chapterTitle}::${threshold}::${searchQueries[0] || ''}`;
 
-  // Use cache only when no external searchOverride is provided and no conflicting usedVideoIds
-  if (!deps.searchOverride) {
+  if (!deps.searchOverride && !deps.videoInfoOverride) {
     const cached = chapterRecommendationCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       const filteredApproved = cached.result.approvedVideos.filter(
-        (v) => !usedVideoIds.has(v.id)
+        (v) => !blockedIds.has(v.id)
       );
       if (filteredApproved.length > 0) {
         const primary = filteredApproved[0];
@@ -1484,7 +1748,7 @@ export async function recommendVideosForChapter(
     }
   }
 
-  // Retrieve candidates from YouTube across chapter-specific queries
+  // Retrieve candidates from YouTube
   const candidateMap = new Map<string, RawYouTubeCandidate>();
   let apiErrorEncountered: string | null = null;
 
@@ -1492,7 +1756,7 @@ export async function recommendVideosForChapter(
     try {
       const rawResults = await searchYouTubeCandidates(query, deps);
       for (const item of rawResults) {
-        if (!item?.id || candidateMap.has(item.id) || usedVideoIds.has(item.id)) {
+        if (!item?.id || candidateMap.has(item.id) || blockedIds.has(item.id)) {
           continue;
         }
         candidateMap.set(item.id, item);
@@ -1504,7 +1768,6 @@ export async function recommendVideosForChapter(
     }
   }
 
-  // If all queries failed with an API error and zero candidates were fetched, fail safely
   if (candidateMap.size === 0 && apiErrorEncountered) {
     return {
       courseTopic: context.courseTopic,
@@ -1515,6 +1778,7 @@ export async function recommendVideosForChapter(
       alternativeVideos: [],
       approvedVideos: [],
       rejectedVideos: [],
+      rejectedVideoIds: context.rejectedVideoIds || [],
       status: 'api_error',
       message: NO_RELEVANT_VIDEOS_MESSAGE,
       threshold,
@@ -1525,15 +1789,18 @@ export async function recommendVideosForChapter(
   const allCandidates = Array.from(candidateMap.values());
   const validCandidates: RawYouTubeCandidate[] = [];
   const rejectedVideos: ChapterVideoRecommendationResult['rejectedVideos'] = [];
+  const newlyRejectedIds = new Set<string>(context.rejectedVideoIds || []);
 
   for (const candidate of allCandidates) {
     const metaCheck = validateVideoMetadata(candidate, context.language || 'English');
     if (!metaCheck.valid) {
+      newlyRejectedIds.add(candidate.id);
       rejectedVideos.push({
         id: candidate.id || 'unknown',
         title: candidate.title || 'Unknown Title',
         channel: candidate.channel || 'Unknown Channel',
         relevanceScore: 0,
+        classification: 'Reject',
         reason: metaCheck.reason || 'Invalid or insufficient video metadata.',
       });
       continue;
@@ -1542,7 +1809,7 @@ export async function recommendVideosForChapter(
   }
 
   if (validCandidates.length === 0) {
-    const emptyResult: ChapterVideoRecommendationResult = {
+    return {
       courseTopic: context.courseTopic,
       category: context.category,
       chapterTitle: context.chapterTitle,
@@ -1551,34 +1818,62 @@ export async function recommendVideosForChapter(
       alternativeVideos: [],
       approvedVideos: [],
       rejectedVideos,
+      rejectedVideoIds: Array.from(newlyRejectedIds),
       status: 'no_relevant_videos',
       message: NO_RELEVANT_VIDEOS_MESSAGE,
       threshold,
     };
-    return emptyResult;
   }
 
-  // Pre-compute deterministic evaluations so obvious subject conflicts/irrelevant items
-  // don't waste Gemini API quota.
+  // Stage A pre-screen on metadata so obvious conflicts don't trigger caption fetches
+  const preFilteredCandidates: RawYouTubeCandidate[] = [];
+  for (const c of validCandidates) {
+    const preDet = evaluateVideoRelevanceDeterministic(
+      { ...c, skipTranscriptFetch: true },
+      context,
+      threshold
+    );
+    if (preDet.hasConflict || preDet.ceilingScore < 50) {
+      newlyRejectedIds.add(c.id);
+      rejectedVideos.push({
+        id: c.id,
+        title: c.title,
+        channel: c.channel,
+        relevanceScore: preDet.relevanceScore,
+        classification: 'Reject',
+        reason: preDet.reason,
+      });
+    } else {
+      preFilteredCandidates.push(c);
+    }
+  }
+
+  // Stage B: Enrich top shortlisted candidates (up to 6) with permitted transcript/tags/category/timestamps
+  const enrichedCandidates: RawYouTubeCandidate[] = [];
+  const shortlist = preFilteredCandidates.slice(0, 6);
+  for (const candidate of shortlist) {
+    const enriched = await enrichCandidateWithTranscriptAndMeta(candidate, deps);
+    enrichedCandidates.push(enriched);
+  }
+
+  // Stage B/D Deterministic Evaluation with transcript + metadata
   const detEvalById = new Map<
     string,
     ReturnType<typeof evaluateVideoRelevanceDeterministic>
   >();
-  for (const candidate of validCandidates) {
+  for (const candidate of enrichedCandidates) {
     detEvalById.set(
       candidate.id,
       evaluateVideoRelevanceDeterministic(candidate, context, threshold)
     );
   }
 
-  const aiCandidates = validCandidates
-    .filter((c) => {
-      const det = detEvalById.get(c.id)!;
-      return !det.hasConflict && det.ceilingScore >= threshold;
-    })
-    .slice(0, 6);
+  const aiCandidates = enrichedCandidates.filter((c) => {
+    const det = detEvalById.get(c.id)!;
+    return !det.hasConflict && det.ceilingScore >= threshold;
+  });
 
-  // Evaluate shortlisted candidates via Gemini AI (if configured & not on quota cooldown)
+  // Stage C: Gemini AI Evaluation
   const geminiEvaluations =
     deps.ai && aiCandidates.length > 0
       ? await evaluateVideosWithGemini(deps.ai, aiCandidates, context)
@@ -1586,21 +1881,25 @@ export async function recommendVideosForChapter(
 
   const approvedVideos: EducationalVideo[] = [];
 
-  for (const candidate of validCandidates) {
+  for (const candidate of enrichedCandidates) {
     const detEval = detEvalById.get(candidate.id)!;
     const aiEval = geminiEvaluations.get(candidate.id);
 
     let finalScore: number;
     let finalRelevant: boolean;
     let finalReason: string;
+    let detectedSubject = detEval.detectedSubject;
+    let mainTopics = detEval.mainTopics || [];
+    let conceptsExplained = detEval.conceptsExplained || [];
+    let educationalLevel = detEval.educationalLevel;
+    let learningObjectivesCovered = detEval.learningObjectivesCovered || [];
+    let shortSummary = detEval.shortSummary;
 
     if (aiEval) {
-      // Combine AI evaluation with strict deterministic conflict & ceiling checks
       finalScore = detEval.hasConflict
         ? Math.min(aiEval.relevanceScore, detEval.ceilingScore)
-        : aiEval.relevanceScore;
-      // Also prevent Gemini from approving a video with 0 topic/chapter keyword overlap
-      if (detEval.ceilingScore < threshold) {
+        : Math.min(aiEval.relevanceScore, detEval.ceilingScore);
+      if (!detEval.transcriptAvailable) {
         finalScore = Math.min(finalScore, detEval.ceilingScore);
       }
       finalRelevant =
@@ -1608,25 +1907,40 @@ export async function recommendVideosForChapter(
         !detEval.hasConflict &&
         finalScore >= threshold;
       finalReason = detEval.hasConflict ? detEval.reason : aiEval.reason;
+      detectedSubject = aiEval.detectedSubject || detectedSubject;
+      mainTopics = aiEval.mainTopics?.length ? aiEval.mainTopics : mainTopics;
+      conceptsExplained = aiEval.conceptsExplained?.length
+        ? aiEval.conceptsExplained
+        : conceptsExplained;
+      educationalLevel = aiEval.educationalLevel || educationalLevel;
+      learningObjectivesCovered = aiEval.learningObjectivesCovered?.length
+        ? aiEval.learningObjectivesCovered
+        : learningObjectivesCovered;
+      shortSummary = aiEval.shortSummary || shortSummary;
     } else {
       finalScore = detEval.relevanceScore;
-      finalRelevant = detEval.isRelevant && !detEval.hasConflict && finalScore >= threshold;
+      finalRelevant =
+        detEval.isRelevant && !detEval.hasConflict && finalScore >= threshold;
       finalReason = detEval.reason;
     }
 
+    const classification = classifyRelevanceScore(finalScore);
+
     if (!finalRelevant || finalScore < threshold) {
+      newlyRejectedIds.add(candidate.id);
       rejectedVideos.push({
         id: candidate.id,
         title: candidate.title,
         channel: candidate.channel,
         relevanceScore: finalScore,
+        classification,
         reason: finalReason,
       });
       continue;
     }
 
     const matchCategory: 'excellent' | 'good' | 'fair' =
-      finalScore >= 90 ? 'excellent' : finalScore >= 80 ? 'good' : 'fair';
+      finalScore >= 85 ? 'excellent' : finalScore >= 70 ? 'good' : 'fair';
 
     approvedVideos.push({
       id: candidate.id,
@@ -1635,8 +1949,22 @@ export async function recommendVideosForChapter(
       duration: candidate.duration || undefined,
       topic: context.chapterTitle,
       relevanceScore: finalScore,
+      classification,
       matchReason: finalReason,
       matchCategory,
+      detectedSubject,
+      mainTopics,
+      conceptsExplained,
+      educationalLevel,
+      learningObjectivesCovered,
+      videoSummary: shortSummary,
+      analysisStatus: detEval.analysisStatus,
+      transcriptAvailable: detEval.transcriptAvailable,
+      misleadingTitleDetected: detEval.misleadingTitleDetected,
+      relevanceBreakdown: detEval.relevanceBreakdown,
+      timestamps: candidate.timestamps,
+      tags: candidate.tags,
+      categoryName: candidate.categoryName,
       embedUrl: candidate.embedUrl || `https://www.youtube.com/embed/${candidate.id}`,
       thumbnailUrl:
         candidate.thumbnailUrl || `https://img.youtube.com/vi/${candidate.id}/mqdefault.jpg`,
@@ -1644,19 +1972,18 @@ export async function recommendVideosForChapter(
     });
   }
 
-  // Sort approved videos by relevance descending and deduplicate
   approvedVideos.sort((a, b) => b.relevanceScore - a.relevanceScore);
 
   const uniqueApproved: EducationalVideo[] = [];
   const seenApproved = new Set<string>();
   for (const v of approvedVideos) {
-    if (!seenApproved.has(v.id) && !usedVideoIds.has(v.id)) {
+    if (!seenApproved.has(v.id) && !blockedIds.has(v.id)) {
       seenApproved.add(v.id);
       uniqueApproved.push(v);
     }
   }
 
-  // Verify embeddability only on top approved candidates (saves ~80% outbound YouTube requests)
+  // Verify embeddability on top approved candidates
   let verifiedApproved = uniqueApproved;
   if (!deps.searchOverride && deps.verifyEmbeddable !== false && uniqueApproved.length > 0) {
     const candidatesToVerify = uniqueApproved.slice(0, limit + 1);
@@ -1666,11 +1993,13 @@ export async function recommendVideosForChapter(
       if (check.embeddable) {
         kept.push(vid);
       } else {
+        newlyRejectedIds.add(vid.id);
         rejectedVideos.push({
           id: vid.id,
           title: vid.title,
           channel: vid.channel,
           relevanceScore: vid.relevanceScore,
+          classification: 'Reject',
           reason: 'Video is not embeddable or restricted by owner.',
         });
       }
@@ -1688,11 +2017,12 @@ export async function recommendVideosForChapter(
       alternativeVideos: [],
       approvedVideos: [],
       rejectedVideos,
+      rejectedVideoIds: Array.from(newlyRejectedIds),
       status: 'no_relevant_videos',
       message: NO_RELEVANT_VIDEOS_MESSAGE,
       threshold,
     };
-    if (!deps.searchOverride) {
+    if (!deps.searchOverride && !deps.videoInfoOverride) {
       chapterRecommendationCache.set(cacheKey, {
         expiresAt: Date.now() + 2 * 60 * 1000,
         result: noMatchResult,
@@ -1715,12 +2045,13 @@ export async function recommendVideosForChapter(
     alternativeVideos,
     approvedVideos: verifiedApproved.slice(0, limit),
     rejectedVideos,
+    rejectedVideoIds: Array.from(newlyRejectedIds),
     status: 'found',
     message: `Found ${verifiedApproved.length} verified relevant educational video(s).`,
     threshold,
   };
 
-  if (!deps.searchOverride) {
+  if (!deps.searchOverride && !deps.videoInfoOverride) {
     chapterRecommendationCache.set(cacheKey, {
       expiresAt: Date.now() + CACHE_TTL_MS,
       result,
@@ -1728,6 +2059,166 @@ export async function recommendVideosForChapter(
   }
 
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Switch-Video / Custom Video Evaluation (Enforces full relevance pipeline)
+// ---------------------------------------------------------------------------
+
+export async function evaluateSingleVideoForChapter(
+  videoInput: {
+    videoId: string;
+    title?: string;
+    description?: string;
+    channel?: string;
+    duration?: string;
+    transcriptText?: string;
+  },
+  context: ChapterVideoContext,
+  deps: VideoServiceDependencies = {}
+): Promise<{
+  approved: boolean;
+  evaluation: VideoRelevanceEvaluation;
+  video?: EducationalVideo;
+}> {
+  const threshold =
+    typeof context.threshold === 'number'
+      ? context.threshold
+      : typeof deps.threshold === 'number'
+      ? deps.threshold
+      : DEFAULT_RELEVANCE_THRESHOLD;
+
+  const cleanId = String(videoInput.videoId || '').trim();
+  const baseCandidate: RawYouTubeCandidate = {
+    id: cleanId,
+    title: videoInput.title || '',
+    description: videoInput.description || '',
+    channel: videoInput.channel || '',
+    duration: videoInput.duration || '',
+    durationMinutes: parseDurationToMinutes(videoInput.duration || '').minutes,
+    embedUrl: `https://www.youtube.com/embed/${cleanId}`,
+    thumbnailUrl: `https://img.youtube.com/vi/${cleanId}/mqdefault.jpg`,
+    isEmbeddable: true,
+    transcriptText: videoInput.transcriptText,
+    source: 'injected',
+  };
+
+  // Fetch genuine metadata + permitted transcript when possible
+  const enriched = await enrichCandidateWithTranscriptAndMeta(baseCandidate, deps);
+
+  // If title/channel still empty after watch fetch, try oEmbed fallback
+  if ((!enriched.title || !enriched.channel) && !deps.searchOverride) {
+    const oembed = await verifyYouTubeEmbeddableViaOEmbed(cleanId);
+    if (!oembed.embeddable) {
+      return {
+        approved: false,
+        evaluation: {
+          isRelevant: false,
+          courseTopic: context.courseTopic,
+          chapter: context.chapterTitle,
+          videoTitle: enriched.title || cleanId,
+          relevanceScore: 0,
+          classification: 'Reject',
+          reason: 'This YouTube video is unavailable, private, or cannot be embedded.',
+          transcriptAvailable: false,
+          analysisStatus: 'incomplete_no_transcript',
+        },
+      };
+    }
+    enriched.title = enriched.title || oembed.title || '';
+    enriched.channel = enriched.channel || oembed.author || '';
+  }
+
+  const metaValid = validateVideoMetadata(enriched, context.language || 'English');
+  if (!metaValid.valid) {
+    return {
+      approved: false,
+      evaluation: {
+        isRelevant: false,
+        courseTopic: context.courseTopic,
+        chapter: context.chapterTitle,
+        videoTitle: enriched.title || cleanId,
+        relevanceScore: 0,
+        classification: 'Reject',
+        reason: metaValid.reason || 'Insufficient or invalid YouTube video metadata.',
+        transcriptAvailable: Boolean(enriched.transcriptAvailable),
+        analysisStatus: enriched.transcriptAvailable ? 'complete' : 'incomplete_no_transcript',
+      },
+    };
+  }
+
+  const detEval = evaluateVideoRelevanceDeterministic(enriched, context, threshold);
+
+  let aiEval: VideoRelevanceEvaluation | undefined;
+  if (deps.ai && !detEval.hasConflict && detEval.ceilingScore >= threshold) {
+    const aiMap = await evaluateVideosWithGemini(deps.ai, [enriched], context);
+    aiEval = aiMap.get(enriched.id);
+  }
+
+  const finalScore = aiEval
+    ? Math.min(aiEval.relevanceScore, detEval.ceilingScore)
+    : detEval.relevanceScore;
+  const approved =
+    !detEval.hasConflict &&
+    (aiEval ? aiEval.isRelevant : detEval.isRelevant) &&
+    finalScore >= threshold;
+
+  const classification = classifyRelevanceScore(finalScore);
+  const reason = detEval.hasConflict
+    ? detEval.reason
+    : aiEval?.reason || detEval.reason;
+
+  const evaluation: VideoRelevanceEvaluation = {
+    ...detEval,
+    relevanceScore: finalScore,
+    classification,
+    isRelevant: approved,
+    reason,
+    detectedSubject: aiEval?.detectedSubject || detEval.detectedSubject,
+    mainTopics: aiEval?.mainTopics?.length ? aiEval.mainTopics : detEval.mainTopics,
+    conceptsExplained: aiEval?.conceptsExplained?.length
+      ? aiEval.conceptsExplained
+      : detEval.conceptsExplained,
+    educationalLevel: aiEval?.educationalLevel || detEval.educationalLevel,
+    learningObjectivesCovered: aiEval?.learningObjectivesCovered?.length
+      ? aiEval.learningObjectivesCovered
+      : detEval.learningObjectivesCovered,
+    shortSummary: aiEval?.shortSummary || detEval.shortSummary,
+  };
+
+  if (!approved) {
+    return { approved: false, evaluation };
+  }
+
+  const video: EducationalVideo = {
+    id: enriched.id,
+    title: enriched.title,
+    channel: enriched.channel,
+    duration: enriched.duration || undefined,
+    topic: context.chapterTitle,
+    relevanceScore: finalScore,
+    classification,
+    matchReason: reason,
+    matchCategory: finalScore >= 85 ? 'excellent' : finalScore >= 70 ? 'good' : 'fair',
+    detectedSubject: evaluation.detectedSubject,
+    mainTopics: evaluation.mainTopics,
+    conceptsExplained: evaluation.conceptsExplained,
+    educationalLevel: evaluation.educationalLevel,
+    learningObjectivesCovered: evaluation.learningObjectivesCovered,
+    videoSummary: evaluation.shortSummary,
+    analysisStatus: evaluation.analysisStatus,
+    transcriptAvailable: evaluation.transcriptAvailable,
+    misleadingTitleDetected: evaluation.misleadingTitleDetected,
+    relevanceBreakdown: evaluation.relevanceBreakdown,
+    timestamps: enriched.timestamps,
+    tags: enriched.tags,
+    categoryName: enriched.categoryName,
+    embedUrl: enriched.embedUrl,
+    thumbnailUrl: enriched.thumbnailUrl,
+    isEmbeddable: true,
+  };
+
+  return { approved: true, evaluation, video };
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,10 +2236,12 @@ export async function recommendVideosForCourseChapters(
     chapters: Array<{
       title: string;
       description?: string;
+      chapterMaterial?: string;
       subtopics?: string[];
       importantConcepts?: string[];
       learningObjectives?: string[];
       videoSearchQuery?: string;
+      rejectedVideoIds?: string[];
     }>;
   },
   deps: VideoServiceDependencies = {}
@@ -1763,13 +2256,13 @@ export async function recommendVideosForCourseChapters(
       alternativeVideos: [],
       approvedVideos: [],
       rejectedVideos: [],
+      rejectedVideoIds: ch.rejectedVideoIds || [],
       status: 'disabled',
       message: 'Video recommendations disabled for this course.',
       threshold: deps.threshold ?? DEFAULT_RELEVANCE_THRESHOLD,
     }));
   }
 
-  // Course-scoped deduplication set: never mix or repeat videos across chapters
   const usedVideoIds = new Set<string>();
   const results: ChapterVideoRecommendationResult[] = [];
 
@@ -1784,6 +2277,7 @@ export async function recommendVideosForCourseChapters(
         category: params.category,
         chapterTitle: ch.title,
         chapterDescription: ch.description,
+        chapterMaterial: ch.chapterMaterial,
         subtopics: ch.subtopics,
         importantConcepts: ch.importantConcepts,
         learningObjectives: ch.learningObjectives,
@@ -1791,6 +2285,7 @@ export async function recommendVideosForCourseChapters(
         language: params.language,
         suggestedSearchQuery: ch.videoSearchQuery,
         targetMinutes: params.targetMinutes,
+        rejectedVideoIds: ch.rejectedVideoIds,
         limit: 4,
       },
       usedVideoIds,
@@ -1799,7 +2294,6 @@ export async function recommendVideosForCourseChapters(
     results.push(rec);
   }
 
-  // Ensure alternativeVideos on each chapter never contain a primaryVideo assigned to another chapter
   const allPrimaryIds = new Set(
     results.map((r) => r.primaryVideo?.id).filter(Boolean) as string[]
   );
@@ -1817,6 +2311,10 @@ export function applyVideoRecommendationToChapter(
   rec: ChapterVideoRecommendationResult,
   includeVideo = true
 ): CourseChapter {
+  const mergedRejectedIds = Array.from(
+    new Set([...(chapter.rejectedVideoIds || []), ...(rec.rejectedVideoIds || [])])
+  );
+
   if (!includeVideo) {
     return {
       ...chapter,
@@ -1826,6 +2324,14 @@ export function applyVideoRecommendationToChapter(
       relevanceScore: undefined,
       videoMatchReason: undefined,
       videoSearchQuery: undefined,
+      videoDetectedSubject: undefined,
+      videoMainTopics: undefined,
+      videoSummary: undefined,
+      videoAnalysisStatus: undefined,
+      videoTranscriptAvailable: undefined,
+      videoClassification: undefined,
+      videoRelevanceBreakdown: undefined,
+      rejectedVideoIds: mergedRejectedIds,
       videoStatus: 'disabled',
       videoMessage: undefined,
       alternativeVideos: [],
@@ -1841,6 +2347,14 @@ export function applyVideoRecommendationToChapter(
       relevanceScore: rec.primaryVideo.relevanceScore,
       videoMatchReason: rec.primaryVideo.matchReason,
       videoSearchQuery: rec.searchQueries[0],
+      videoDetectedSubject: rec.primaryVideo.detectedSubject,
+      videoMainTopics: rec.primaryVideo.mainTopics,
+      videoSummary: rec.primaryVideo.videoSummary,
+      videoAnalysisStatus: rec.primaryVideo.analysisStatus,
+      videoTranscriptAvailable: rec.primaryVideo.transcriptAvailable,
+      videoClassification: rec.primaryVideo.classification,
+      videoRelevanceBreakdown: rec.primaryVideo.relevanceBreakdown,
+      rejectedVideoIds: mergedRejectedIds,
       videoStatus: 'found',
       videoMessage: undefined,
       alternativeVideos: rec.alternativeVideos,
@@ -1855,6 +2369,14 @@ export function applyVideoRecommendationToChapter(
     relevanceScore: undefined,
     videoMatchReason: undefined,
     videoSearchQuery: rec.searchQueries[0],
+    videoDetectedSubject: undefined,
+    videoMainTopics: undefined,
+    videoSummary: undefined,
+    videoAnalysisStatus: undefined,
+    videoTranscriptAvailable: undefined,
+    videoClassification: undefined,
+    videoRelevanceBreakdown: undefined,
+    rejectedVideoIds: mergedRejectedIds,
     videoStatus: rec.status === 'api_error' ? 'api_error' : 'no_relevant_videos',
     videoMessage: rec.message || NO_RELEVANT_VIDEOS_MESSAGE,
     alternativeVideos: [],

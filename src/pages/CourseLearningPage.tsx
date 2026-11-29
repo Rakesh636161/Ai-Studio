@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import confetti from 'canvas-confetti';
 import {
@@ -25,6 +25,8 @@ import {
   Info,
   BookOpen,
   ExternalLink,
+  RefreshCw,
+  Square,
 } from 'lucide-react';
 import { Course, CourseChapter, VideoRecommendation } from '../types';
 import { MarkdownView } from '../components/MarkdownView';
@@ -41,6 +43,9 @@ export const CourseLearningPage: React.FC = () => {
   // Video switcher & Study notes state
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [switchingVideo, setSwitchingVideo] = useState(false);
+  const [refreshingVideos, setRefreshingVideos] = useState(false);
+  const [videoModalError, setVideoModalError] = useState<string | null>(null);
+  const [pageNotice, setPageNotice] = useState<string | null>(null);
   const [copiedNotes, setCopiedNotes] = useState(false);
 
   // Embedded AI Tutor state
@@ -48,7 +53,18 @@ export const CourseLearningPage: React.FC = () => {
   const [tutorQuestion, setTutorQuestion] = useState('');
   const [tutorStyle, setTutorStyle] = useState<'simple' | 'detailed' | 'practical'>('simple');
   const [tutorLoading, setTutorLoading] = useState(false);
-  const [tutorChat, setTutorChat] = useState<Array<{ sender: 'user' | 'tutor'; text: string; style?: string }>>([]);
+  const [tutorCopiedIdx, setTutorCopiedIdx] = useState<number | null>(null);
+  const tutorAbortRef = useRef<AbortController | null>(null);
+  const [tutorChat, setTutorChat] = useState<
+    Array<{
+      sender: 'user' | 'tutor';
+      text: string;
+      style?: string;
+      isError?: boolean;
+      retryQuestion?: string;
+      codeSnippet?: string;
+    }>
+  >([]);
 
   // Assessment State (Strictly 5 MCQs)
   const [mcqAnswers, setMcqAnswers] = useState<Record<string, number>>({});
@@ -125,47 +141,88 @@ export const CourseLearningPage: React.FC = () => {
 
   const [videoSuccessNotice, setVideoSuccessNotice] = useState<string | null>(null);
 
-  const handleSelectVideo = async (video: Partial<VideoRecommendation> & { id?: string; videoId?: string; title?: string }) => {
+  const handleSelectVideo = async (
+    video: Partial<VideoRecommendation> & { id?: string; videoId?: string; title?: string },
+    isCustomUrl = false
+  ) => {
     if (!course || !currentChapter) return;
     setSwitchingVideo(true);
+    setVideoModalError(null);
     const chId = currentChapter.id || String(currentChapter.chapterNumber);
     const token = localStorage.getItem('coursestudio_token') || '';
     try {
+      const payload = isCustomUrl
+        ? { videoId: video.id || video.videoId }
+        : {
+            videoId: video.id || video.videoId,
+            videoTitle: video.title,
+            title: video.title,
+            videoChannel: video.channel || (video as any).channelTitle,
+            channel: video.channel || (video as any).channelTitle,
+            thumbnailUrl: video.thumbnailUrl,
+            relevanceScore: video.relevanceScore,
+            score: video.relevanceScore,
+            matchReason: video.matchReason,
+          };
+
       const res = await fetch(`/api/courses/${course.id}/chapters/${chId}/select-video`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({
-          videoId: video.id || video.videoId,
-          videoTitle: video.title,
-          title: video.title,
-          videoChannel: video.channel || (video as any).channelTitle,
-          channel: video.channel || (video as any).channelTitle,
-          thumbnailUrl: video.thumbnailUrl,
-          relevanceScore: video.relevanceScore,
-          score: video.relevanceScore,
-          matchReason: video.matchReason,
-        }),
+        body: JSON.stringify(payload),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        const data = await res.json();
         const updatedCourse = data.course || data;
         setCourse(updatedCourse);
         setShowVideoModal(false);
         setCustomVideoUrl('');
-        setVideoSuccessNotice(`Video updated for Lecture ${currentChapter.chapterNumber}!`);
+        setVideoModalError(null);
+        setVideoSuccessNotice(`Verified & updated video for Lecture ${currentChapter.chapterNumber}!`);
         setTimeout(() => setVideoSuccessNotice(null), 4000);
       } else {
-        const errData = await res.json().catch(() => ({}));
-        alert(errData.error || 'Failed to update video.');
+        if (data.course) {
+          setCourse(data.course);
+        }
+        setVideoModalError(data.error || 'Selected video failed the chapter relevance check.');
       }
     } catch (err) {
       console.error(err);
-      alert('Network error switching video. Please try again.');
+      setVideoModalError('Network error while verifying video relevance. Please try again.');
     } finally {
       setSwitchingVideo(false);
+    }
+  };
+
+  const handleRefreshChapterVideos = async () => {
+    if (!course || !currentChapter || refreshingVideos) return;
+    setRefreshingVideos(true);
+    setVideoModalError(null);
+    const chId = currentChapter.id || String(currentChapter.chapterNumber);
+    const token = localStorage.getItem('coursestudio_token') || '';
+    try {
+      const res = await fetch(`/api/courses/${course.id}/chapters/${chId}/refresh-videos`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.course) {
+        setCourse(data.course);
+        if (data.chapter?.videoId) {
+          setVideoSuccessNotice(`Refreshed educational video recommendations for Lecture ${currentChapter.chapterNumber}.`);
+          setTimeout(() => setVideoSuccessNotice(null), 4000);
+        } else {
+          setVideoModalError(data.message || 'No new relevant educational videos found excluding rejected videos.');
+        }
+      } else {
+        setVideoModalError(data.error || 'Failed to refresh videos.');
+      }
+    } catch {
+      setVideoModalError('Network error refreshing video recommendations.');
+    } finally {
+      setRefreshingVideos(false);
     }
   };
 
@@ -179,15 +236,10 @@ export const CourseLearningPage: React.FC = () => {
       cleanId = cleanId.split('youtu.be/')[1]?.split('?')[0] || cleanId;
     } else if (cleanId.includes('youtube.com/embed/')) {
       cleanId = cleanId.split('embed/')[1]?.split('?')[0] || cleanId;
+    } else if (cleanId.includes('youtube.com/shorts/')) {
+      cleanId = cleanId.split('shorts/')[1]?.split('?')[0] || cleanId;
     }
-    handleSelectVideo({
-      id: cleanId,
-      videoId: cleanId,
-      title: `${currentChapter?.title || 'Lecture'} (Custom Video)`,
-      channel: 'Verified YouTube Video',
-      relevanceScore: 98,
-      matchReason: 'Custom video selected for Lecture ' + currentChapter?.chapterNumber,
-    });
+    handleSelectVideo({ id: cleanId, videoId: cleanId }, true);
   };
 
   const handleCopyNotes = () => {
@@ -298,45 +350,165 @@ export const CourseLearningPage: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const handleAskTutor = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tutorQuestion.trim() || !course || !currentChapter) return;
+  const handleStopEmbeddedTutor = () => {
+    if (tutorAbortRef.current) {
+      tutorAbortRef.current.abort();
+      tutorAbortRef.current = null;
+    }
+    setTutorLoading(false);
+  };
 
-    const q = tutorQuestion.trim();
+  const sendEmbeddedTutorQuery = async (
+    q: string,
+    opts?: { appendUser?: boolean; replaceErrorIdx?: number }
+  ) => {
+    if (!q.trim() || !course || !currentChapter || tutorLoading) return;
     const style = tutorStyle;
-    setTutorQuestion('');
-    setTutorChat((prev) => [...prev, { sender: 'user', text: q, style }]);
+    const priorHistory = tutorChat
+      .filter((m, idx) => !m.isError && idx !== opts?.replaceErrorIdx)
+      .map((m) => ({ sender: m.sender, text: m.text }));
+
+    if (typeof opts?.replaceErrorIdx === 'number') {
+      setTutorChat((prev) => prev.filter((_, i) => i !== opts.replaceErrorIdx));
+    }
+    if (opts?.appendUser !== false) {
+      setTutorChat((prev) => [...prev, { sender: 'user', text: q, style }]);
+    }
+
+    // Append live streaming placeholder at the end
+    setTutorChat((prev) => [...prev, { sender: 'tutor', text: '' }]);
     setTutorLoading(true);
+    const controller = new AbortController();
+    tutorAbortRef.current = controller;
 
     try {
-      const res = await fetch('/api/tutor/ask', {
+      const res = await fetch('/api/tutor/ask/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           question: q,
+          courseId: course.id,
           courseTitle: course.title,
           chapterTitle: `Day ${currentChapter.chapterNumber}: ${currentChapter.title}`,
           conceptContext: currentChapter.description,
           explanationStyle: style,
+          history: priorHistory,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data.reply) {
-        setTutorChat((prev) => [...prev, { sender: 'tutor', text: data.reply }]);
-      } else {
-        setTutorChat((prev) => [
-          ...prev,
-          { sender: 'tutor', text: data.error || 'I had trouble answering that. Please try rephrasing.' },
-        ]);
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('text/event-stream')) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Request failed (${res.status}). Check GEMINI_API_KEY configuration.`);
       }
-    } catch (err) {
-      setTutorChat((prev) => [
-        ...prev,
-        { sender: 'tutor', text: 'Network connection error. Please try again.' },
-      ]);
+      if (!res.body) {
+        throw new Error('Streaming response unavailable.');
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      let accumulated = '';
+      let finalDoneText = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        let boundary = sseBuffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const rawEvent = sseBuffer.slice(0, boundary);
+          sseBuffer = sseBuffer.slice(boundary + 2);
+          boundary = sseBuffer.indexOf('\n\n');
+          const dataLine = rawEvent
+            .split('\n')
+            .filter((l) => l.startsWith('data:'))
+            .map((l) => l.slice(5).trim())
+            .join('');
+          if (!dataLine) continue;
+          let evt: any;
+          try {
+            evt = JSON.parse(dataLine);
+          } catch {
+            continue;
+          }
+          if (evt.type === 'delta') {
+            accumulated = typeof evt.accumulated === 'string' ? evt.accumulated : accumulated + (evt.text || '');
+            setTutorChat((prev) => {
+              if (prev.length === 0) return prev;
+              const updated = [...prev];
+              updated[updated.length - 1] = { ...updated[updated.length - 1], text: accumulated };
+              return updated;
+            });
+          } else if (evt.type === 'error') {
+            throw new Error(evt.error || 'Gemini streaming failed.');
+          } else if (evt.type === 'done') {
+            finalDoneText = evt.response || evt.reply || accumulated;
+          }
+        }
+      }
+
+      const finalText = (finalDoneText || accumulated).trim();
+      if (!finalText) {
+        throw new Error('No response received from Gemini API. Please retry.');
+      }
+      setTutorChat((prev) => {
+        if (prev.length === 0) return prev;
+        const updated = [...prev];
+        updated[updated.length - 1] = { ...updated[updated.length - 1], text: finalText };
+        return updated;
+      });
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setTutorChat((prev) => {
+          if (prev.length === 0) return prev;
+          const last = prev[prev.length - 1];
+          if (last.sender === 'tutor' && !last.text.trim()) {
+            return prev.slice(0, -1);
+          }
+          return prev;
+        });
+        return;
+      }
+      const errMsg = err?.message || 'Unable to reach Gemini AI Tutor. Check GEMINI_API_KEY configuration and retry.';
+      setTutorChat((prev) => {
+        if (prev.length === 0) {
+          return [{ sender: 'tutor', text: errMsg, isError: true, retryQuestion: q }];
+        }
+        const updated = [...prev];
+        updated[updated.length - 1] = {
+          sender: 'tutor',
+          text: errMsg,
+          isError: true,
+          retryQuestion: q,
+        };
+        return updated;
+      });
     } finally {
+      tutorAbortRef.current = null;
       setTutorLoading(false);
     }
+  };
+
+  const handleAskTutor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tutorQuestion.trim()) return;
+    const q = tutorQuestion.trim();
+    setTutorQuestion('');
+    await sendEmbeddedTutorQuery(q, { appendUser: true });
+  };
+
+  const handleRegenerateEmbeddedTutor = async () => {
+    const lastUser = [...tutorChat].reverse().find((m) => m.sender === 'user');
+    if (!lastUser || tutorLoading) return;
+    setTutorChat((prev) => {
+      const lastTutorIdx = [...prev].reverse().findIndex((m) => m.sender === 'tutor');
+      if (lastTutorIdx === -1) return prev;
+      const idx = prev.length - 1 - lastTutorIdx;
+      return prev.slice(0, idx);
+    });
+    await sendEmbeddedTutorQuery(lastUser.text, { appendUser: false });
   };
 
   // Submit 5-question assessment
@@ -349,10 +521,11 @@ export const CourseLearningPage: React.FC = () => {
     // Check if student selected answers
     const answeredCount = Object.keys(mcqAnswers).length;
     if (answeredCount === 0) {
-      alert('Please select your answers for the assessment questions before submitting.');
+      setPageNotice('Please select your answers for the assessment questions before submitting.');
       return;
     }
 
+    setPageNotice(null);
     setIsSubmitting(true);
     setAssessmentResult(null);
 
@@ -390,7 +563,7 @@ export const CourseLearningPage: React.FC = () => {
       }
     } catch (err) {
       console.error(err);
-      alert('Error submitting assessment. Please check your network and try again.');
+      setPageNotice('Error submitting assessment. Please check your network and try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -639,16 +812,35 @@ export const CourseLearningPage: React.FC = () => {
               {course.includeVideo && currentChapter.videoId ? (
                 <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-5 sm:p-6 space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-xs font-bold text-slate-800 truncate">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="text-xs font-bold text-slate-800 truncate max-w-sm">
                         {currentChapter.videoTitle || 'Educational Video Lecture'}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full shrink-0">
-                        ✓ {currentChapter.relevanceScore || 96}% Concept Score
+                      <span
+                        className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border shrink-0 ${
+                          (currentChapter.relevanceScore || 0) >= 85
+                            ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                            : (currentChapter.relevanceScore || 0) >= 70
+                            ? 'text-blue-700 bg-blue-50 border-blue-200'
+                            : 'text-amber-700 bg-amber-50 border-amber-200'
+                        }`}
+                      >
+                        {currentChapter.relevanceScore || 75}% · {currentChapter.videoClassification || ((currentChapter.relevanceScore || 0) >= 85 ? 'Highly relevant' : 'Relevant')}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
+                          currentChapter.videoAnalysisStatus === 'incomplete_no_transcript'
+                            ? 'text-amber-700 bg-amber-50 border-amber-200'
+                            : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                        }`}
+                      >
+                        {currentChapter.videoAnalysisStatus === 'incomplete_no_transcript'
+                          ? 'Incomplete (No Transcript)'
+                          : 'Transcript & Content Analyzed'}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
                       <a
                         href={`https://www.youtube.com/watch?v=${currentChapter.videoId}`}
                         target="_blank"
@@ -662,11 +854,25 @@ export const CourseLearningPage: React.FC = () => {
 
                       <button
                         type="button"
-                        onClick={() => setShowVideoModal(true)}
+                        onClick={handleRefreshChapterVideos}
+                        disabled={refreshingVideos}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                        title="Re-run content verification and fetch fresh matching videos"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${refreshingVideos ? 'animate-spin' : ''}`} />
+                        <span>{refreshingVideos ? 'Refreshing...' : 'Refresh'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoModalError(null);
+                          setShowVideoModal(true);
+                        }}
                         className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 rounded-lg border border-purple-200 transition-colors cursor-pointer"
                       >
                         <VideoIcon className="w-3.5 h-3.5" />
-                        <span>Switch Video / Instructor</span>
+                        <span>Switch Video</span>
                       </button>
                     </div>
                   </div>
@@ -692,20 +898,65 @@ export const CourseLearningPage: React.FC = () => {
                     <span className="font-semibold text-slate-700">
                       Channel: <strong className="text-[#8150E8]">{currentChapter.videoChannel || 'AlphaWave Educational Network'}</strong>
                     </span>
-                    <span className="text-slate-400 text-[11px]">
-                      Concept-targeted recommendation (No whole-course duplicates)
-                    </span>
+                    {currentChapter.videoDetectedSubject && (
+                      <span className="text-xs font-semibold text-slate-600">
+                        Detected Subject: <strong className="text-slate-900">{currentChapter.videoDetectedSubject}</strong>
+                      </span>
+                    )}
                   </div>
 
-                  {currentChapter.videoMatchReason && (
-                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-150 text-xs text-slate-600 flex items-start gap-2.5">
+                  {/* Multi-Stage Educational Video Analysis Summary & Weighted Breakdown */}
+                  <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 text-xs text-slate-600 space-y-2.5">
+                    <div className="flex items-start gap-2.5">
                       <Sparkles className="w-4 h-4 text-[#8150E8] shrink-0 mt-0.5" />
-                      <div className="leading-relaxed">
-                        <strong className="text-slate-900 block mb-0.5">Transparent Relevance Verification:</strong>
-                        <span>{currentChapter.videoMatchReason}</span>
+                      <div className="leading-relaxed min-w-0 flex-1">
+                        <strong className="text-slate-900 block mb-0.5">Educational Content Analysis & Summary:</strong>
+                        <p className="text-slate-700">
+                          {currentChapter.videoSummary || currentChapter.videoMatchReason || 'Verified educational lecture aligned with this chapter.'}
+                        </p>
+                        {currentChapter.videoSummary && currentChapter.videoMatchReason && (
+                          <p className="text-[11px] text-slate-500 mt-1">
+                            <strong>Recommendation Factor:</strong> {currentChapter.videoMatchReason}
+                          </p>
+                        )}
                       </div>
                     </div>
-                  )}
+
+                    {currentChapter.videoMainTopics && currentChapter.videoMainTopics.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[11px] font-semibold text-slate-500 mr-1">Main Topics:</span>
+                        {currentChapter.videoMainTopics.slice(0, 4).map((topicItem, idx) => (
+                          <span
+                            key={idx}
+                            className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-700"
+                          >
+                            {topicItem}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {currentChapter.videoRelevanceBreakdown && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200/80 text-[11px]">
+                        <div className="bg-white rounded-lg p-2 border border-slate-150">
+                          <span className="text-slate-400 block">Transcript (50%)</span>
+                          <strong className="text-slate-800">{currentChapter.videoRelevanceBreakdown.transcriptContentScore}/50</strong>
+                        </div>
+                        <div className="bg-white rounded-lg p-2 border border-slate-150">
+                          <span className="text-slate-400 block">Chapter (25%)</span>
+                          <strong className="text-slate-800">{currentChapter.videoRelevanceBreakdown.chapterTopicScore}/25</strong>
+                        </div>
+                        <div className="bg-white rounded-lg p-2 border border-slate-150">
+                          <span className="text-slate-400 block">Metadata (15%)</span>
+                          <strong className="text-slate-800">{currentChapter.videoRelevanceBreakdown.metadataScore}/15</strong>
+                        </div>
+                        <div className="bg-white rounded-lg p-2 border border-slate-150">
+                          <span className="text-slate-400 block">Educational (10%)</span>
+                          <strong className="text-slate-800">{currentChapter.videoRelevanceBreakdown.educationalSuitabilityScore}/10</strong>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ) : course.includeVideo ? (
                 <div className="bg-amber-50/70 rounded-2xl border border-amber-200 p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -718,18 +969,32 @@ export const CourseLearningPage: React.FC = () => {
                         {currentChapter.videoMessage || 'No relevant educational videos found for this chapter. Please try again later.'}
                       </h3>
                       <p className="text-xs text-slate-600 mt-1">
-                        Only verified videos matching both the course topic and this specific chapter are displayed. You can still link a custom YouTube tutorial manually if desired.
+                        Only verified videos matching both the course topic and this specific chapter are displayed. You can refresh recommendations or test a custom YouTube tutorial URL.
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowVideoModal(true)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-purple-700 bg-white hover:bg-purple-50 rounded-xl border border-purple-200 transition-colors shrink-0 cursor-pointer"
-                  >
-                    <VideoIcon className="w-3.5 h-3.5" />
-                    <span>Add Custom Video</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleRefreshChapterVideos}
+                      disabled={refreshingVideos}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 rounded-xl border border-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingVideos ? 'animate-spin' : ''}`} />
+                      <span>{refreshingVideos ? 'Refreshing...' : 'Retry Search'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoModalError(null);
+                        setShowVideoModal(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-purple-700 bg-white hover:bg-purple-50 rounded-xl border border-purple-200 transition-colors shrink-0 cursor-pointer"
+                    >
+                      <VideoIcon className="w-3.5 h-3.5" />
+                      <span>Add Custom Video</span>
+                    </button>
+                  </div>
                 </div>
               ) : null}
 
@@ -1057,6 +1322,19 @@ export const CourseLearningPage: React.FC = () => {
                     })}
                   </div>
 
+                  {pageNotice && (
+                    <div className="p-3 rounded-xl mb-4 bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900 flex items-center justify-between gap-2">
+                      <span>{pageNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setPageNotice(null)}
+                        className="text-amber-700 hover:text-amber-900 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+
                   {/* Submission Action Bar */}
                   <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-4 border-t border-slate-100">
                     <div>
@@ -1122,12 +1400,13 @@ export const CourseLearningPage: React.FC = () => {
               )}
 
               {/* Bottom Navigation Toolbar */}
-              <div className="sticky bottom-4 z-20 mt-12 p-4 bg-white/95 backdrop-blur-md rounded-2xl border border-slate-200 shadow-xl flex items-center justify-between gap-4">
+              <div className="mt-12 mb-8 p-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between gap-4">
                 <button
                   onClick={() => {
                     if (selectedChapterIndex > 0) {
                       setSelectedChapterIndex(selectedChapterIndex - 1);
                       setAssessmentResult(null);
+                      setPageNotice(null);
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }
                   }}
@@ -1147,11 +1426,12 @@ export const CourseLearningPage: React.FC = () => {
                     if (selectedChapterIndex < course.chapters.length - 1) {
                       const nextCh = course.chapters[selectedChapterIndex + 1];
                       if (!nextCh.isUnlocked) {
-                        alert('Lecture ' + nextCh.chapterNumber + ' is locked! Score at least 75% on the assessment to unlock it.');
+                        setPageNotice(`Lecture ${nextCh.chapterNumber} is locked! Score at least 75% on the current assessment to unlock it.`);
                         return;
                       }
                       setSelectedChapterIndex(selectedChapterIndex + 1);
                       setAssessmentResult(null);
+                      setPageNotice(null);
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     } else if (completedCount >= course.chapters.length) {
                       navigate(`/course/${course.id}/final-exam`);
@@ -1196,16 +1476,29 @@ export const CourseLearningPage: React.FC = () => {
                   Switch Lecture Video
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Select an alternate instructor or explanation style for Lecture {currentChapter.chapterNumber}
+                  All selections pass our relevance pipeline. Unrelated videos are rejected automatically.
                 </p>
               </div>
               <button
-                onClick={() => setShowVideoModal(false)}
-                className="p-1 text-slate-400 hover:text-slate-700"
+                onClick={() => {
+                  setVideoModalError(null);
+                  setShowVideoModal(false);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {videoModalError && (
+              <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <strong className="block text-rose-900">Video Rejected for This Chapter</strong>
+                  <span>{videoModalError}</span>
+                </div>
+              </div>
+            )}
 
             <div className="space-y-3">
               {/* Current video */}
@@ -1216,7 +1509,7 @@ export const CourseLearningPage: React.FC = () => {
                       Currently Selected Video
                     </span>
                     <span className="text-xs font-bold text-emerald-700">
-                      {currentChapter.relevanceScore || 96}% Score
+                      {currentChapter.relevanceScore || 75}% · {currentChapter.videoClassification || 'Relevant'}
                     </span>
                   </div>
                   <h4 className="text-xs font-bold text-slate-900">{currentChapter.videoTitle || currentChapter.title}</h4>
@@ -1232,9 +1525,20 @@ export const CourseLearningPage: React.FC = () => {
 
               {/* Alternatives */}
               <div className="pt-2">
-                <h4 className="text-xs font-bold text-slate-700 mb-2">
-                  Alternative Recommended Videos
-                </h4>
+                <div className="flex items-center justify-between mb-2">
+                  <h4 className="text-xs font-bold text-slate-700">
+                    Alternative Recommended Videos
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={handleRefreshChapterVideos}
+                    disabled={refreshingVideos}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#8150E8] hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshingVideos ? 'animate-spin' : ''}`} />
+                    <span>{refreshingVideos ? 'Refreshing...' : 'Find Fresh Options'}</span>
+                  </button>
+                </div>
 
                 {currentChapter.alternativeVideos && currentChapter.alternativeVideos.length > 0 ? (
                   <div className="space-y-2.5">
@@ -1247,27 +1551,32 @@ export const CourseLearningPage: React.FC = () => {
                           <h5 className="text-xs font-bold text-slate-900 line-clamp-1">
                             {alt.title}
                           </h5>
-                          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+                          <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500">
                             <span>{alt.channel || alt.channelTitle}</span>
                             <span>·</span>
                             <span className="font-semibold text-emerald-600">
-                              {alt.relevanceScore}% Match
+                              {alt.relevanceScore}% ({alt.classification || (alt.relevanceScore >= 85 ? 'Highly relevant' : 'Relevant')})
                             </span>
+                            {alt.analysisStatus === 'incomplete_no_transcript' && (
+                              <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                                No transcript
+                              </span>
+                            )}
                           </div>
-                          {alt.matchReason && (
-                            <p className="text-[10px] text-slate-400 mt-1 line-clamp-1">
-                              {alt.matchReason}
+                          {(alt.videoSummary || alt.matchReason) && (
+                            <p className="text-[10px] text-slate-500 mt-1 line-clamp-2">
+                              {alt.videoSummary || alt.matchReason}
                             </p>
                           )}
                         </div>
 
                         <button
-                          onClick={() => handleSelectVideo(alt)}
+                          onClick={() => handleSelectVideo(alt, false)}
                           disabled={switchingVideo}
                           className="px-3.5 py-1.5 text-xs font-bold text-white rounded-lg transition-transform active:scale-95 disabled:opacity-50 shrink-0 cursor-pointer"
                           style={{ backgroundColor: '#8150E8' }}
                         >
-                          {switchingVideo ? 'Switching...' : 'Use This Video'}
+                          {switchingVideo ? 'Verifying...' : 'Use This Video'}
                         </button>
                       </div>
                     ))}
@@ -1280,7 +1589,7 @@ export const CourseLearningPage: React.FC = () => {
                 {/* Or Enter Custom Video Link */}
                 <div className="pt-3 border-t border-slate-100 mt-3">
                   <h4 className="text-xs font-bold text-slate-700 mb-1.5">
-                    Or Enter Any YouTube Video URL / ID
+                    Or Enter Any YouTube Video URL / ID (Verified Before Switching)
                   </h4>
                   <form onSubmit={handleCustomVideoSubmit} className="flex gap-2">
                     <input
@@ -1296,11 +1605,11 @@ export const CourseLearningPage: React.FC = () => {
                       className="px-4 py-2 text-xs font-bold text-white rounded-lg transition-transform active:scale-95 disabled:opacity-50 shrink-0 cursor-pointer"
                       style={{ backgroundColor: '#8150E8' }}
                     >
-                      {switchingVideo ? 'Applying...' : 'Set Video'}
+                      {switchingVideo ? 'Checking...' : 'Verify & Set'}
                     </button>
                   </form>
                   <p className="text-[10px] text-slate-400 mt-1">
-                    Updates only Lecture {currentChapter.chapterNumber} without affecting any other chapters.
+                    Videos unrelated to "{currentChapter.title}" are automatically rejected and won't be recommended again for this chapter.
                   </p>
                 </div>
               </div>
@@ -1314,25 +1623,38 @@ export const CourseLearningPage: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 flex flex-col max-h-[85vh]">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-purple-50 text-[#8150E8] flex items-center justify-center">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-purple-50 text-[#8150E8] flex items-center justify-center shrink-0">
                   <Sparkles className="w-4 h-4" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3 className="text-sm font-bold text-slate-900">
                     AI Doubt Solver Tutor
                   </h3>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[11px] text-slate-500 truncate">
                     Context: Day {currentChapter.chapterNumber} – {currentChapter.title}
                   </p>
                 </div>
               </div>
-              <button
-                onClick={() => setShowTutorModal(false)}
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {tutorChat.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTutorChat([])}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 bg-slate-100 rounded-lg cursor-pointer"
+                    title="Clear modal chat"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Clear</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowTutorModal(false)}
+                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Explanation Mode Selector */}
@@ -1350,7 +1672,7 @@ export const CourseLearningPage: React.FC = () => {
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  Simple (ELI5)
+                  Simple & Natural
                 </button>
                 <button
                   type="button"
@@ -1386,35 +1708,96 @@ export const CourseLearningPage: React.FC = () => {
                     Ask any doubt about Lecture {currentChapter.chapterNumber}
                   </p>
                   <p className="text-[11px] text-slate-400 mt-1 max-w-xs">
-                    The tutor is trained on this exact lesson and will clarify any concept or code snippet.
+                    Uses your lesson notes when relevant, and handles general or follow-up questions naturally.
                   </p>
                 </div>
               ) : (
-                tutorChat.map((msg, idx) => (
-                  <div
-                    key={idx}
-                    className={`flex flex-col ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
-                  >
+                tutorChat.map((msg, idx) => {
+                  const isTutor = msg.sender === 'tutor';
+                  const isLastTutor =
+                    isTutor &&
+                    !msg.isError &&
+                    idx === tutorChat.map((m) => m.sender === 'tutor' && !m.isError).lastIndexOf(true);
+
+                  return (
                     <div
-                      className={`max-w-[85%] rounded-2xl p-3 text-xs leading-relaxed whitespace-pre-line ${
-                        msg.sender === 'user'
-                          ? 'bg-[#8150E8] text-white rounded-br-xs'
-                          : 'bg-slate-100 text-slate-800 rounded-bl-xs'
-                      }`}
+                      key={idx}
+                      className={`flex flex-col ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
                     >
-                      {msg.sender === 'user' ? (
-                        <span>{msg.text}</span>
-                      ) : (
-                        <MarkdownView content={msg.text} />
+                      <div
+                        className={`max-w-[88%] rounded-2xl p-3 text-xs leading-relaxed ${
+                          msg.sender === 'user'
+                            ? 'bg-[#8150E8] text-white rounded-br-xs whitespace-pre-line'
+                            : msg.isError
+                            ? 'bg-rose-50 border border-rose-200 text-rose-800 rounded-bl-xs'
+                            : 'bg-slate-100 text-slate-800 rounded-bl-xs'
+                        }`}
+                      >
+                        {msg.sender === 'user' ? (
+                          <span>{msg.text}</span>
+                        ) : (
+                          <MarkdownView content={msg.text} />
+                        )}
+                      </div>
+
+                      {isTutor && (
+                        <div className="flex items-center gap-3 mt-1 px-1 text-[10px] text-slate-400">
+                          {!msg.isError && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(msg.text);
+                                setTutorCopiedIdx(idx);
+                                setTimeout(() => setTutorCopiedIdx(null), 1500);
+                              }}
+                              className="inline-flex items-center gap-1 hover:text-[#8150E8] cursor-pointer"
+                            >
+                              {tutorCopiedIdx === idx ? (
+                                <Check className="w-3 h-3 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{tutorCopiedIdx === idx ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          )}
+
+                          {isLastTutor && (
+                            <button
+                              type="button"
+                              onClick={handleRegenerateEmbeddedTutor}
+                              disabled={tutorLoading}
+                              className="inline-flex items-center gap-1 hover:text-[#8150E8] cursor-pointer disabled:opacity-40"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Regenerate</span>
+                            </button>
+                          )}
+
+                          {msg.isError && msg.retryQuestion && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                sendEmbeddedTutorQuery(msg.retryQuestion!, {
+                                  appendUser: false,
+                                  replaceErrorIdx: idx,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-rose-700 font-semibold hover:underline cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Retry</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
-              {tutorLoading && (
-                <div className="flex items-center gap-2 text-xs text-purple-700 bg-purple-50 p-2.5 rounded-xl animate-pulse">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>AI Tutor is thinking...</span>
+              {tutorLoading && tutorChat[tutorChat.length - 1]?.text === '' && (
+                <div className="flex items-center gap-2 text-xs text-purple-700 bg-purple-50 p-2.5 rounded-xl">
+                  <Sparkles className="w-3.5 h-3.5 animate-spin" />
+                  <span>Gemini is thinking...</span>
                 </div>
               )}
             </div>
@@ -1425,18 +1808,29 @@ export const CourseLearningPage: React.FC = () => {
                 type="text"
                 value={tutorQuestion}
                 onChange={(e) => setTutorQuestion(e.target.value)}
-                placeholder="e.g. Can you explain pointers with a real-life analogy?"
+                placeholder="Ask any question or lecture doubt..."
                 className="flex-1 px-3.5 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#8150E8]"
               />
-              <button
-                type="submit"
-                disabled={tutorLoading || !tutorQuestion.trim()}
-                className="px-4 py-2 text-xs font-bold text-white rounded-xl shadow-xs transition-opacity disabled:opacity-50 flex items-center gap-1 cursor-pointer"
-                style={{ backgroundColor: '#8150E8' }}
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>Ask</span>
-              </button>
+              {tutorLoading ? (
+                <button
+                  type="button"
+                  onClick={handleStopEmbeddedTutor}
+                  className="px-3.5 py-2 text-xs font-bold text-white bg-slate-900 rounded-xl shadow-xs flex items-center gap-1 cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!tutorQuestion.trim()}
+                  className="px-4 py-2 text-xs font-bold text-white rounded-xl shadow-xs transition-opacity disabled:opacity-50 flex items-center gap-1 cursor-pointer"
+                  style={{ backgroundColor: '#8150E8' }}
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Ask</span>
+                </button>
+              )}
             </form>
           </div>
         </div>

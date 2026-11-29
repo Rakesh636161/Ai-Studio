@@ -11,6 +11,7 @@ export interface ExtractedVideoData {
   durationSeconds: number;
   durationFormatted: string;
   frames: string[]; // Base64 JPEG data URLs
+  audioTranscriptSnippet?: string;
   sampleScenario?: string;
 }
 
@@ -165,9 +166,28 @@ export async function extractVideoFrames(
 
       let currentIdx = 0;
 
+      const collectEmbeddedCues = (): string => {
+        try {
+          const tracks = video.textTracks;
+          const texts: string[] = [];
+          for (let t = 0; t < tracks.length; t++) {
+            const cues = tracks[t]?.cues;
+            if (!cues) continue;
+            for (let c = 0; c < cues.length && texts.length < 40; c++) {
+              const cueText = (cues[c] as any)?.text;
+              if (cueText) texts.push(String(cueText).replace(/<[^>]+>/g, '').trim());
+            }
+          }
+          return texts.join(' ').trim().slice(0, 1500);
+        } catch {
+          return '';
+        }
+      };
+
       const seekNext = () => {
         if (signal?.aborted) return;
         if (currentIdx >= timestamps.length) {
+          const audioTranscriptSnippet = collectEmbeddedCues();
           cleanup();
           resolve({
             processingId,
@@ -176,6 +196,7 @@ export async function extractVideoFrames(
             durationSeconds: Math.round(duration),
             durationFormatted: formatDuration(duration),
             frames,
+            audioTranscriptSnippet: audioTranscriptSnippet || undefined,
           });
           return;
         }

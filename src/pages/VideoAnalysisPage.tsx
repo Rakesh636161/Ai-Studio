@@ -167,6 +167,7 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
     try {
       let frames: string[] = [];
       let durationSeconds = precomputedDuration || 1200;
+      let audioTranscriptSnippet = '';
 
       // Extract video frames if not already pre-provided
       if (precomputedFrames && precomputedFrames.length > 0) {
@@ -176,7 +177,7 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
         setStatusMessage('2/5: Extracted visual frames of lecture slides, equations & board...');
       } else {
         setAnalysisProgress(20);
-        setStatusMessage('2/5: Extracting high-clarity keyframes across lecture timeline...');
+        setStatusMessage('2/5: Extracting keyframes & embedded caption cues across lecture timeline...');
 
         const extracted = await extractVideoFrames(
           source,
@@ -196,6 +197,7 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
 
         frames = extracted.frames;
         durationSeconds = extracted.durationSeconds;
+        audioTranscriptSnippet = extracted.audioTranscriptSnippet || '';
         setExtractedFrames(frames);
       }
 
@@ -206,7 +208,7 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
       setStatusMessage('3/5: Detecting spoken language & verifying English compliance...');
 
       setAnalysisProgress(75);
-      setStatusMessage('4/5: Analyzing visual evidence & identifying exact academic subject (DBMS, Networks, OS, Python)...');
+      setStatusMessage('4/5: Analyzing visual evidence, spoken cues & academic subject...');
 
       // Call Backend Multimodal Video Analysis API
       const token = localStorage.getItem('coursestudio_token') || user.id;
@@ -222,6 +224,7 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
           fileSize,
           durationSeconds,
           frames,
+          audioTranscriptSnippet: audioTranscriptSnippet || undefined,
           sampleScenario,
         }),
         signal: controller.signal,
@@ -329,10 +332,10 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
         navigate(`/course-learning/${data.courseId}`);
       } else {
         const err = await res.json();
-        alert(err.error || 'Failed to create interactive course from video.');
+        setAnalysisError(err.error || 'Failed to create interactive course from video.');
       }
     } catch (e: any) {
-      alert(e.message || 'Error creating course from video.');
+      setAnalysisError(e.message || 'Error creating course from video.');
     } finally {
       setIsCreatingCourse(false);
     }
@@ -656,6 +659,19 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
                         Language: {analysis.detectedLanguage} (Verified)
                       </span>
 
+                      {/* Analysis completeness tag */}
+                      <span
+                        className={`inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                          analysis.analysisStatus === 'incomplete_no_transcript'
+                            ? 'text-amber-700 bg-amber-50 border-amber-200'
+                            : 'text-purple-700 bg-purple-50 border-purple-200'
+                        }`}
+                      >
+                        {analysis.analysisStatus === 'incomplete_no_transcript'
+                          ? 'Incomplete (No Transcript)'
+                          : 'Complete Analysis'}
+                      </span>
+
                       <span className="text-xs font-semibold text-slate-500">
                         Confidence: {analysis.confidenceScore}%
                       </span>
@@ -691,6 +707,21 @@ export const VideoAnalysisPage: React.FC<VideoAnalysisPageProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Spoken vs Visual Comparison Banner */}
+                {analysis.spokenVsVisualAlignment && (
+                  <div className="p-3.5 rounded-xl bg-purple-50/50 dark:bg-purple-950/20 border border-purple-200/70 dark:border-purple-900/40 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                    <strong className="text-purple-900 dark:text-purple-300 block">
+                      Spoken Audio vs Visual Slide Alignment:
+                    </strong>
+                    <p>{analysis.spokenVsVisualAlignment}</p>
+                    {analysis.transcriptSnippet && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-purple-200/50 line-clamp-2">
+                        <strong>Captured Transcript Excerpt:</strong> "{analysis.transcriptSnippet}"
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Visual Evidence Section */}
                 {analysis.visualEvidence && analysis.visualEvidence.length > 0 && (

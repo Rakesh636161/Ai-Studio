@@ -198,9 +198,29 @@ async function runUnitTests() {
     chapterTitle: 'Google Ads and PPC Advertising',
   });
   assert.equal(googleAdsEval.isRelevant, true);
+  assert.equal(googleAdsEval.analysisStatus, 'incomplete_no_transcript');
   assert.ok(
-    googleAdsEval.relevanceScore >= 80,
-    `Expected >= 80 for Google Ads tutorial, got ${googleAdsEval.relevanceScore}`
+    googleAdsEval.relevanceScore >= DEFAULT_RELEVANCE_THRESHOLD && googleAdsEval.relevanceScore <= 78,
+    `Expected metadata-only score in [70, 78] due to missing transcript cap, got ${googleAdsEval.relevanceScore}`
+  );
+
+  const googleAdsWithTranscript = evaluateVideoRelevanceDeterministic(
+    {
+      ...googleAdsVideo,
+      transcriptAvailable: true,
+      transcriptText:
+        'Welcome to this Google Ads and PPC advertising tutorial for digital marketing. Today we configure search campaigns, keyword match types, cost per click bidding, ad groups, quality score, and conversion tracking.',
+    },
+    {
+      courseTopic: 'Digital Marketing',
+      category: 'Business',
+      chapterTitle: 'Google Ads and PPC Advertising',
+    }
+  );
+  assert.equal(googleAdsWithTranscript.analysisStatus, 'complete');
+  assert.ok(
+    googleAdsWithTranscript.relevanceScore >= 85,
+    `Expected >= 85 for transcript-verified Google Ads tutorial, got ${googleAdsWithTranscript.relevanceScore}`
   );
 
   // 1F. Empty / no relevant match returns no video + exact fallback message (NO random fallback video)

@@ -16,6 +16,8 @@ import {
   applyVideoRecommendationToChapter,
   evaluateVideoRelevanceDeterministic,
   evaluateVideosWithGemini,
+  evaluateSingleVideoForChapter,
+  classifyRelevanceScore,
   generateChapterSearchQueries,
   isGeminiQuotaError,
   isGeminiModelOnCooldown,
@@ -23,6 +25,17 @@ import {
   NO_RELEVANT_VIDEOS_MESSAGE,
   DEFAULT_RELEVANCE_THRESHOLD,
 } from './src/server/videoRecommendationService.ts';
+import {
+  generateTutorReply,
+  streamTutorReply,
+  buildTutorCourseContext,
+  createGeminiClient,
+  verifyGeminiConnection,
+  getConfiguredGeminiKey,
+  classifyGeminiError,
+  TutorServiceError,
+  type ExplanationMode,
+} from './src/server/aiTutorService.ts';
 import {
   findUserByEmail,
   findUserById,
@@ -58,6 +71,8 @@ import {
   getCertificateById,
   saveCertificate,
   getTutorConversation,
+  getTutorConversationsForUser,
+  getTutorConversationById,
   saveTutorConversation,
   deleteTutorConversation,
   getAllUsers,
@@ -105,10 +120,9 @@ const isProduction = process.env.NODE_ENV === 'production';
 app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
-// Initialize Gemini SDK with User-Agent telemetry
-const apiKey = process.env.GEMINI_API_KEY || '';
-const isValidKey = apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey.length > 5;
-const ai = isValidKey
+// Initialize Gemini SDK with User-Agent telemetry (and resolve dynamically for live secret updates)
+const apiKey = getConfiguredGeminiKey();
+const ai = apiKey
   ? new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -118,6 +132,10 @@ const ai = isValidKey
       },
     })
   : null;
+
+function getLiveGeminiClient(): GoogleGenAI {
+  return createGeminiClient(getConfiguredGeminiKey());
+}
 
 // Timeout wrapper to ensure responsiveness with ample margin
 const withTimeout = <T>(promise: Promise<T>, ms: number = 20000): Promise<T> => {
@@ -2008,8 +2026,10 @@ Return JSON schema:
   const chapterVideoInputs = rawChapters.slice(0, chapterCount).map((rawCh: any, i: number) => ({
     title: rawCh.title || `Chapter ${i + 1}: ${topic}`,
     description: rawCh.description,
+    chapterMaterial: rawCh.content?.sections?.map((s: any) => `${s.title}: ${s.content}`).join('\n') || rawCh.description,
     subtopics: Array.isArray(rawCh.subtopics) ? rawCh.subtopics : [],
     importantConcepts: Array.isArray(rawCh.subtopics) ? rawCh.subtopics : [rawCh.title || topic],
+    learningObjectives: Array.isArray(rawCh.keyTakeaways) ? rawCh.keyTakeaways : [rawCh.title || topic],
     videoSearchQuery: rawCh.videoSearchQuery,
   }));
 
@@ -5551,6 +5571,7 @@ app.post('/api/courses/:id/chapters', authenticateUser, async (req: Request, res
         alternativeVideos: [],
         approvedVideos: [],
         rejectedVideos: [],
+        rejectedVideoIds: [],
         status: 'disabled' as const,
         message: 'Video recommendations disabled for this course.',
         threshold: DEFAULT_RELEVANCE_THRESHOLD,
@@ -5694,6 +5715,9 @@ app.post('/api/courses/:id/chapters/:chapterId/regenerate', authenticateUser, as
           category: course.category || 'Education',
           chapterTitle: currentCh.title,
           chapterDescription: currentCh.description,
+          chapterMaterial: currentCh.content?.sections?.map(s => `${s.title}: ${s.content}`).join('\n'),
+          learningObjectives: currentCh.content?.keyTakeaways || [`Understand ${currentCh.title}`],
+          rejectedVideoIds: currentCh.rejectedVideoIds || [],
           difficulty: course.difficulty || 'Beginner',
           targetMinutes: 25,
           limit: 4,
@@ -5710,6 +5734,7 @@ app.post('/api/courses/:id/chapters/:chapterId/regenerate', authenticateUser, as
         alternativeVideos: [],
         approvedVideos: [],
         rejectedVideos: [],
+        rejectedVideoIds: currentCh.rejectedVideoIds || [],
         status: 'disabled' as const,
         message: 'Video recommendations disabled for this course.',
         threshold: DEFAULT_RELEVANCE_THRESHOLD,
@@ -5772,8 +5797,8 @@ JSON schema:
   return res.json({ success: true, chapter: course.chapters[chIndex], course });
 });
 
-// POST /api/courses/:id/chapters/:chapterId/select-video (Module 4: Switch to alternative video)
-app.post('/api/courses/:id/chapters/:chapterId/select-video', authenticateUser, (req: Request, res: Response) => {
+// POST /api/courses/:id/chapters/:chapterId/select-video (Module 4: Verified video switching with relevance check)
+app.post('/api/courses/:id/chapters/:chapterId/select-video', authenticateUser, async (req: Request, res: Response) => {
   const course = getCourseById(req.params.id);
   if (!course) {
     return res.status(404).json({ error: 'Course not found' });
@@ -5786,7 +5811,18 @@ app.post('/api/courses/:id/chapters/:chapterId/select-video', authenticateUser, 
     return res.status(404).json({ error: 'Chapter not found' });
   }
 
-  const { videoId, videoTitle, title, videoChannel, channel, relevanceScore, score, matchReason } = req.body;
+  const {
+    videoId,
+    videoTitle,
+    title,
+    videoDescription,
+    description,
+    videoChannel,
+    channel,
+    transcriptText,
+    duration,
+  } = req.body || {};
+
   if (!videoId) {
     return res.status(400).json({ error: 'videoId is required' });
   }
@@ -5798,35 +5834,178 @@ app.post('/api/courses/:id/chapters/:chapterId/select-video', authenticateUser, 
     cleanId = cleanId.split('youtu.be/')[1]?.split('?')[0] || cleanId;
   } else if (cleanId.includes('youtube.com/embed/')) {
     cleanId = cleanId.split('embed/')[1]?.split('?')[0] || cleanId;
+  } else if (cleanId.includes('youtube.com/shorts/')) {
+    cleanId = cleanId.split('shorts/')[1]?.split('?')[0] || cleanId;
   }
 
-  const vTitle = videoTitle || title || course.chapters[chIndex].videoTitle || 'Lecture Video';
-  const vChannel = videoChannel || channel || course.chapters[chIndex].videoChannel || 'Verified Educational Network';
-  const vScore = typeof relevanceScore === 'number' ? relevanceScore : (typeof score === 'number' ? score : 96);
-  const vReason = matchReason || course.chapters[chIndex].videoMatchReason || 'Concept-targeted lecture video';
+  const currentChapter = course.chapters[chIndex];
+  const matchedAlt = (currentChapter.alternativeVideos || []).find(
+    v => (v.id || (v as any).videoId) === cleanId
+  );
 
-  const oldVideo: EducationalVideo = {
-    id: course.chapters[chIndex].videoId || '',
-    title: course.chapters[chIndex].videoTitle || '',
-    channel: course.chapters[chIndex].videoChannel || '',
-    relevanceScore: course.chapters[chIndex].relevanceScore || 95,
-    embedUrl: `https://www.youtube.com/embed/${course.chapters[chIndex].videoId}`,
-    thumbnailUrl: `https://img.youtube.com/vi/${course.chapters[chIndex].videoId}/mqdefault.jpg`,
-    matchReason: course.chapters[chIndex].videoMatchReason,
+  const chapterMaterial = [
+    currentChapter.description,
+    currentChapter.content?.introduction,
+    ...(currentChapter.content?.sections?.map(s => `${s.title}: ${s.content}`) || []),
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 2500);
+
+  const checkResult = await evaluateSingleVideoForChapter(
+    {
+      videoId: cleanId,
+      title: videoTitle || title || matchedAlt?.title || undefined,
+      description: videoDescription || description || undefined,
+      channel: videoChannel || channel || matchedAlt?.channel || matchedAlt?.channelTitle || undefined,
+      duration: duration || matchedAlt?.duration || undefined,
+      transcriptText: typeof transcriptText === 'string' ? transcriptText : undefined,
+    },
+    {
+      courseTopic: course.title,
+      category: course.category || 'Education',
+      chapterTitle: currentChapter.title,
+      chapterDescription: currentChapter.description,
+      chapterMaterial,
+      learningObjectives: currentChapter.content?.keyTakeaways || [`Master ${currentChapter.title}`],
+      difficulty: course.difficulty || 'Beginner',
+      language: 'English',
+      rejectedVideoIds: currentChapter.rejectedVideoIds || [],
+    },
+    { ai, youtubeApiKey: YOUTUBE_API_KEY }
+  );
+
+  if (!checkResult.approved || !checkResult.video) {
+    const updatedRejectedIds = Array.from(
+      new Set([...(currentChapter.rejectedVideoIds || []), cleanId])
+    );
+    currentChapter.rejectedVideoIds = updatedRejectedIds;
+    currentChapter.alternativeVideos = (currentChapter.alternativeVideos || []).filter(
+      v => (v.id || (v as any).videoId) !== cleanId
+    );
+    updateCourseInDB(course.id, { chapters: course.chapters });
+
+    return res.status(422).json({
+      success: false,
+      rejected: true,
+      error: `Selected video failed chapter relevance check (${checkResult.evaluation.relevanceScore}% - ${checkResult.evaluation.classification || 'Reject'}): ${checkResult.evaluation.reason}`,
+      evaluation: checkResult.evaluation,
+      rejectedVideoIds: updatedRejectedIds,
+      course,
+    });
+  }
+
+  const approvedVideo = checkResult.video;
+  const oldVideo: EducationalVideo | null = currentChapter.videoId
+    ? {
+        id: currentChapter.videoId,
+        title: currentChapter.videoTitle || currentChapter.title,
+        channel: currentChapter.videoChannel || 'Verified Educational Network',
+        relevanceScore: currentChapter.relevanceScore || 75,
+        classification: currentChapter.videoClassification || classifyRelevanceScore(currentChapter.relevanceScore || 75),
+        embedUrl: `https://www.youtube.com/embed/${currentChapter.videoId}`,
+        thumbnailUrl: `https://img.youtube.com/vi/${currentChapter.videoId}/mqdefault.jpg`,
+        matchReason: currentChapter.videoMatchReason,
+        detectedSubject: currentChapter.videoDetectedSubject,
+        mainTopics: currentChapter.videoMainTopics,
+        videoSummary: currentChapter.videoSummary,
+        analysisStatus: currentChapter.videoAnalysisStatus,
+        transcriptAvailable: currentChapter.videoTranscriptAvailable,
+        relevanceBreakdown: currentChapter.videoRelevanceBreakdown,
+      }
+    : null;
+
+  const existingAlts = currentChapter.alternativeVideos || [];
+  const rejectedSet = new Set(currentChapter.rejectedVideoIds || []);
+  const updatedAlts = [
+    ...(oldVideo && oldVideo.id !== cleanId && !rejectedSet.has(oldVideo.id) ? [oldVideo] : []),
+    ...existingAlts.filter(v => {
+      const vid = v.id || (v as any).videoId;
+      return vid !== cleanId && vid !== oldVideo?.id && !rejectedSet.has(vid);
+    }),
+  ].slice(0, 4);
+
+  course.chapters[chIndex] = {
+    ...currentChapter,
+    videoId: approvedVideo.id,
+    videoTitle: approvedVideo.title,
+    videoChannel: approvedVideo.channel,
+    relevanceScore: approvedVideo.relevanceScore,
+    videoMatchReason: approvedVideo.matchReason,
+    videoDetectedSubject: approvedVideo.detectedSubject,
+    videoMainTopics: approvedVideo.mainTopics,
+    videoSummary: approvedVideo.videoSummary,
+    videoAnalysisStatus: approvedVideo.analysisStatus,
+    videoTranscriptAvailable: approvedVideo.transcriptAvailable,
+    videoClassification: approvedVideo.classification,
+    videoRelevanceBreakdown: approvedVideo.relevanceBreakdown,
+    videoStatus: 'found',
+    videoMessage: undefined,
+    alternativeVideos: updatedAlts,
   };
 
-  const existingAlts = course.chapters[chIndex].alternativeVideos || [];
-  const updatedAlts = [oldVideo, ...existingAlts.filter(v => (v.id || (v as any).videoId) !== cleanId && (v.id || (v as any).videoId) !== oldVideo.id)].slice(0, 4);
-
-  course.chapters[chIndex].videoId = cleanId;
-  course.chapters[chIndex].videoTitle = vTitle;
-  course.chapters[chIndex].videoChannel = vChannel;
-  course.chapters[chIndex].relevanceScore = vScore;
-  course.chapters[chIndex].videoMatchReason = vReason;
-  course.chapters[chIndex].alternativeVideos = updatedAlts;
-
   updateCourseInDB(course.id, { chapters: course.chapters });
-  return res.json({ success: true, chapter: course.chapters[chIndex], course });
+  return res.json({
+    success: true,
+    chapter: course.chapters[chIndex],
+    evaluation: checkResult.evaluation,
+    course,
+  });
+});
+
+// POST /api/courses/:id/chapters/:chapterId/refresh-videos - Re-run pipeline excluding rejected & sibling videos
+app.post('/api/courses/:id/chapters/:chapterId/refresh-videos', authenticateUser, async (req: Request, res: Response) => {
+  const course = getCourseById(req.params.id);
+  if (!course) {
+    return res.status(404).json({ error: 'Course not found' });
+  }
+
+  const chIndex = course.chapters.findIndex(
+    ch => ch.id === req.params.chapterId || ch.chapterNumber.toString() === req.params.chapterId
+  );
+  if (chIndex === -1) {
+    return res.status(404).json({ error: 'Chapter not found' });
+  }
+
+  const currentCh = course.chapters[chIndex];
+  const usedVideoIds = new Set(
+    course.chapters.filter((_, idx) => idx !== chIndex).map(c => c.videoId).filter(Boolean) as string[]
+  );
+  const chapterMaterial = [
+    currentCh.description,
+    currentCh.content?.introduction,
+    ...(currentCh.content?.sections?.map(s => `${s.title}: ${s.content}`) || []),
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 2500);
+
+  const videoRec = await recommendVideosForChapter(
+    {
+      courseTopic: course.title,
+      category: course.category || 'Education',
+      chapterTitle: currentCh.title,
+      chapterDescription: currentCh.description,
+      chapterMaterial,
+      learningObjectives: currentCh.content?.keyTakeaways || [`Master ${currentCh.title}`],
+      rejectedVideoIds: currentCh.rejectedVideoIds || [],
+      difficulty: course.difficulty || 'Beginner',
+      targetMinutes: 25,
+      limit: 4,
+    },
+    usedVideoIds,
+    { ai, youtubeApiKey: YOUTUBE_API_KEY }
+  );
+
+  course.chapters[chIndex] = applyVideoRecommendationToChapter(currentCh, videoRec, course.includeVideo !== false);
+  updateCourseInDB(course.id, { chapters: course.chapters });
+  return res.json({
+    success: true,
+    status: videoRec.status,
+    message: videoRec.message,
+    chapter: course.chapters[chIndex],
+    course,
+  });
 });
 
 // ----------------------------------------------------
@@ -6406,11 +6585,16 @@ app.post('/api/videos/evaluate', async (req: Request, res: Response) => {
       category = 'Education',
       chapter = '',
       chapterTitle = '',
+      chapterDescription = '',
+      chapterMaterial = '',
+      learningObjectives = [],
       videoTitle = '',
       videoDescription = '',
       channel = '',
       duration = '15:00',
-      videoId = 'evalCandidate1',
+      transcriptText = '',
+      tags = [],
+      videoId = 'evalCand001',
       threshold = DEFAULT_RELEVANCE_THRESHOLD,
     } = req.body || {};
 
@@ -6426,24 +6610,36 @@ app.post('/api/videos/evaluate', async (req: Request, res: Response) => {
         ? Math.round(threshold)
         : DEFAULT_RELEVANCE_THRESHOLD;
 
+    const cleanId = /^[a-zA-Z0-9_-]{11}$/.test(String(videoId)) ? String(videoId) : 'evalCand001';
+    const hasProvidedTranscript = typeof transcriptText === 'string' && transcriptText.trim().length > 20;
+
     const candidate = {
-      id: /^[a-zA-Z0-9_-]{11}$/.test(String(videoId)) ? String(videoId) : 'evalCand001',
+      id: cleanId,
       title: String(videoTitle).trim(),
       description: String(videoDescription || '').trim(),
       channel: String(channel || 'Educational Channel').trim(),
       duration: String(duration || '15:00'),
       durationMinutes: 15,
-      embedUrl: `https://www.youtube.com/embed/${videoId}`,
-      thumbnailUrl: `https://img.youtube.com/vi/${videoId}/mqdefault.jpg`,
+      tags: Array.isArray(tags) ? tags : undefined,
+      transcriptText: hasProvidedTranscript ? transcriptText.trim() : undefined,
+      transcriptAvailable: hasProvidedTranscript,
+      skipTranscriptFetch: !hasProvidedTranscript && cleanId === 'evalCand001',
+      embedUrl: `https://www.youtube.com/embed/${cleanId}`,
+      thumbnailUrl: `https://img.youtube.com/vi/${cleanId}/mqdefault.jpg`,
       isEmbeddable: true,
       source: 'injected' as const,
     };
 
-    const detEval = evaluateVideoRelevanceDeterministic(
-      candidate,
-      { courseTopic: courseTopic.trim(), category, chapterTitle: resolvedChapter },
-      effectiveThreshold
-    );
+    const evalContext = {
+      courseTopic: courseTopic.trim(),
+      category,
+      chapterTitle: resolvedChapter,
+      chapterDescription: String(chapterDescription || ''),
+      chapterMaterial: String(chapterMaterial || ''),
+      learningObjectives: Array.isArray(learningObjectives) ? learningObjectives : undefined,
+    };
+
+    const detEval = evaluateVideoRelevanceDeterministic(candidate, evalContext, effectiveThreshold);
 
     let evaluation: VideoRelevanceEvaluation = {
       isRelevant: detEval.isRelevant && !detEval.hasConflict && detEval.relevanceScore >= effectiveThreshold,
@@ -6451,29 +6647,39 @@ app.post('/api/videos/evaluate', async (req: Request, res: Response) => {
       chapter: detEval.chapter,
       videoTitle: detEval.videoTitle,
       relevanceScore: detEval.relevanceScore,
+      classification: detEval.classification,
       reason: detEval.reason,
+      detectedSubject: detEval.detectedSubject,
+      mainTopics: detEval.mainTopics,
+      conceptsExplained: detEval.conceptsExplained,
+      educationalLevel: detEval.educationalLevel,
+      learningObjectivesCovered: detEval.learningObjectivesCovered,
+      shortSummary: detEval.shortSummary,
+      transcriptAvailable: detEval.transcriptAvailable,
+      analysisStatus: detEval.analysisStatus,
+      misleadingTitleDetected: detEval.misleadingTitleDetected,
+      relevanceBreakdown: detEval.relevanceBreakdown,
     };
 
     if (ai && !detEval.hasConflict && detEval.ceilingScore >= effectiveThreshold) {
-      const geminiMap = await evaluateVideosWithGemini(ai, [candidate], {
-        courseTopic: courseTopic.trim(),
-        category,
-        chapterTitle: resolvedChapter,
-      });
+      const geminiMap = await evaluateVideosWithGemini(ai, [candidate], evalContext);
       const aiEval = geminiMap.get(candidate.id);
       if (aiEval) {
-        const finalScore = detEval.hasConflict
-          ? Math.min(aiEval.relevanceScore, detEval.ceilingScore)
-          : detEval.ceilingScore < effectiveThreshold
-          ? Math.min(aiEval.relevanceScore, detEval.ceilingScore)
-          : aiEval.relevanceScore;
+        const finalScore = Math.min(aiEval.relevanceScore, detEval.ceilingScore);
         evaluation = {
+          ...evaluation,
           isRelevant: aiEval.isRelevant && !detEval.hasConflict && finalScore >= effectiveThreshold,
-          courseTopic: courseTopic.trim(),
-          chapter: resolvedChapter,
-          videoTitle: candidate.title,
           relevanceScore: finalScore,
+          classification: classifyRelevanceScore(finalScore),
           reason: detEval.hasConflict ? detEval.reason : aiEval.reason,
+          detectedSubject: aiEval.detectedSubject || evaluation.detectedSubject,
+          mainTopics: aiEval.mainTopics?.length ? aiEval.mainTopics : evaluation.mainTopics,
+          conceptsExplained: aiEval.conceptsExplained?.length ? aiEval.conceptsExplained : evaluation.conceptsExplained,
+          educationalLevel: aiEval.educationalLevel || evaluation.educationalLevel,
+          learningObjectivesCovered: aiEval.learningObjectivesCovered?.length
+            ? aiEval.learningObjectivesCovered
+            : evaluation.learningObjectivesCovered,
+          shortSummary: aiEval.shortSummary || evaluation.shortSummary,
         };
       }
     }
@@ -7065,6 +7271,7 @@ app.post('/api/pdf/:documentId/create-course', authenticateUser, async (req: Req
     // 5 MCQs per chapter
     const defaultMCQs = generateDefaultAssessment(topicName, ch.title, i + 1).mcqs;
 
+    const firstRec = recVideo || altVideos[0];
     chapters.push({
       id: `ch-${Date.now().toString(36)}-${i + 1}`,
       chapterNumber: i + 1,
@@ -7076,6 +7283,13 @@ app.post('/api/pdf/:documentId/create-course', authenticateUser, async (req: Req
       videoChannel: recVideo?.channel,
       relevanceScore: recVideo?.relevanceScore,
       videoMatchReason: recVideo?.matchReason,
+      videoDetectedSubject: recVideo?.detectedSubject,
+      videoMainTopics: recVideo?.mainTopics,
+      videoSummary: recVideo?.videoSummary,
+      videoAnalysisStatus: recVideo?.analysisStatus,
+      videoTranscriptAvailable: recVideo?.transcriptAvailable,
+      videoClassification: recVideo?.classification,
+      videoRelevanceBreakdown: recVideo?.relevanceBreakdown,
       videoSearchQuery,
       videoStatus,
       videoMessage,
@@ -8642,194 +8856,543 @@ Where $\\alpha$ is the learning rate hyperparameter.`,
   };
 }
 
-// POST /api/tutor/chat - Full-featured Intelligent AI Tutor with multi-turn history
+// Per-user / per-IP sliding window rate limiter for AI Tutor requests
+const tutorRateWindow = new Map<string, number[]>();
+const TUTOR_RATE_LIMIT_MAX = 25;
+const TUTOR_RATE_WINDOW_MS = 60 * 1000;
+const MAX_TUTOR_QUESTION_LEN = 8000;
+
+function checkTutorRateLimit(key: string): boolean {
+  const now = Date.now();
+  const timestamps = (tutorRateWindow.get(key) || []).filter((ts) => now - ts < TUTOR_RATE_WINDOW_MS);
+  if (timestamps.length >= TUTOR_RATE_LIMIT_MAX) {
+    tutorRateWindow.set(key, timestamps);
+    return false;
+  }
+  timestamps.push(now);
+  tutorRateWindow.set(key, timestamps);
+  return true;
+}
+
+function sendTutorErrorJson(res: Response, err: unknown) {
+  const classified = classifyGeminiError(err);
+  return res.status(classified.statusCode || 500).json({
+    error: classified.message,
+    code: classified.code,
+    retryable: classified.retryable,
+  });
+}
+
+// GET /api/tutor/health & /api/ai/health - Validate Gemini API key configuration and optional live probe
+app.get(['/api/tutor/health', '/api/ai/health'], async (req: Request, res: Response) => {
+  const liveProbe = req.query.live === 'true' || req.query.live === '1';
+  const status = await verifyGeminiConnection(null, { liveProbe });
+  return res.json(status);
+});
+
+// GET /api/tutor/conversations - List all conversation sessions for current user
+app.get('/api/tutor/conversations', authenticateUser, (req: Request, res: Response) => {
+  const user = (req as any).user;
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const conversations = getTutorConversationsForUser(user.id);
+  return res.json({
+    success: true,
+    conversations,
+  });
+});
+
+// GET /api/tutor/conversations/:courseId - Get conversation(s) for a course (or specific ?conversationId=)
+app.get('/api/tutor/conversations/:courseId', authenticateUser, (req: Request, res: Response) => {
+  const user = (req as any).user;
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const { courseId } = req.params;
+  const conversationId = typeof req.query.conversationId === 'string' ? req.query.conversationId : undefined;
+  const conversation = getTutorConversation(user.id, courseId, conversationId) || null;
+  const conversations = getTutorConversationsForUser(user.id).filter(
+    c => courseId === 'all' || c.courseId === courseId
+  );
+
+  return res.json({
+    success: true,
+    conversation,
+    conversations,
+  });
+});
+
+// POST /api/tutor/chat - ChatGPT-like Gemini AI Tutor with persistent multi-session history (no silent mock fallback)
 app.post('/api/tutor/chat', authenticateUser, async (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
     return res.status(401).json({ error: 'Authentication required' });
   }
+  if (!checkTutorRateLimit(`tutor:${user.id}`)) {
+    return res.status(429).json({
+      error: 'Too many requests sent in a short time. Please wait a few seconds before sending another message.',
+      code: 'QUOTA_EXCEEDED',
+      retryable: true,
+    });
+  }
+
   const {
+    conversationId,
     courseId = 'general',
     chapterTitle = '',
     question,
     explanationMode = 'simple',
     codeContext = '',
-  } = req.body;
+    newChat = false,
+    modePreference,
+  } = req.body || {};
 
   if (!question || typeof question !== 'string' || !question.trim()) {
-    return res.status(400).json({ error: 'Question is required.' });
+    return res.status(400).json({ error: 'Please enter a question before sending.' });
   }
+  if (question.trim().length > MAX_TUTOR_QUESTION_LEN) {
+    return res.status(400).json({ error: `Message is too long (max ${MAX_TUTOR_QUESTION_LEN} characters).` });
+  }
+
+  const normalizedMode: ExplanationMode =
+    explanationMode === 'detailed'
+      ? 'detailed'
+      : explanationMode === 'practical'
+      ? 'practical'
+      : 'simple';
 
   const isGeneralMode = !courseId || courseId === 'general';
   const course = !isGeneralMode ? getCourseById(courseId) : null;
-  const courseTitle = course?.title || 'General Knowledge & Mentorship';
-  const courseCategory = course?.category || 'General';
+  const userPDFs = getPDFDocumentsForUser(user.id);
+  const courseContext = buildTutorCourseContext(course, chapterTitle, userPDFs);
+  const courseTitle = courseContext?.courseTitle || 'General Knowledge & Mentorship';
 
-  // Find relevant chapter notes if available
-  const currentChapter = course?.chapters.find(ch =>
-    ch.title.toLowerCase().includes(chapterTitle.toLowerCase()) ||
-    chapterTitle.toLowerCase().includes(ch.title.toLowerCase())
-  );
-  const chapterNotes = currentChapter?.content?.sections?.map(s => `[${s.title}]: ${s.content}`).join('\n') || '';
-
-  // Retrieve past conversation history for multi-turn context
-  const existingConv = getTutorConversation(user.id, courseId);
+  const existingConv = newChat
+    ? undefined
+    : conversationId
+    ? getTutorConversationById(user.id, String(conversationId))
+    : getTutorConversation(user.id, courseId);
   const historyMessages = existingConv?.messages || [];
 
-  let aiResponseText = '';
-  let codeSnippet: string | undefined = undefined;
+  try {
+    const client = getLiveGeminiClient();
+    const tutorResult = await generateTutorReply(
+      {
+        question: question.trim(),
+        explanationMode: normalizedMode,
+        codeContext: typeof codeContext === 'string' ? codeContext : undefined,
+        historyMessages,
+        courseContext,
+        modePreference: modePreference === 'general' || modePreference === 'course' ? modePreference : undefined,
+      },
+      client
+    );
 
-  const qLower = question.trim().toLowerCase().replace(/[?.,!~]+$/, '');
-  const collapsedQ = qLower.replace(/(.)\1{2,}/g, '$1$1').replace(/^(h+)i+$/i, 'hi').replace(/^(h+)e+y+$/i, 'hey');
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const userMessage: TutorMessage = {
+      id: `msg-${Date.now()}-u`,
+      role: 'user',
+      content: question.trim(),
+      codeSnippet: typeof codeContext === 'string' && codeContext.trim() ? codeContext.trim() : undefined,
+      explanationMode: normalizedMode,
+      intent: tutorResult.intent,
+      timestamp: nowTime,
+    };
 
-  // Fast-path for direct greetings, casual conversation, and core factual queries
-  if (
-    /^(h+i+|h+e+y+|h+e+l+l*o+|h+o+l+a+|howdy|greetings|sup|yo|what'?s\s*up|hiya|namaste|vanakkam)\b/i.test(qLower) ||
-    /^(good\s+(morning|afternoon|evening|day|night))\b/i.test(qLower) ||
-    /^(hi|hello|hey|greetings|hola)$/i.test(collapsedQ)
-  ) {
-    aiResponseText = `Hello! 👋 How can I help you today?`;
-  } else if (/^(how are you|how are you doing|how's it going|how are things|how do you do|how r u)\b/i.test(qLower)) {
-    aiResponseText = `I'm doing great! Thanks for asking. What would you like to explore today?`;
-  } else if (/^(thank you|thanks|thx|thank you so much|many thanks|appreciate it|thank u|ty)\b/i.test(qLower)) {
-    aiResponseText = `You're welcome! Happy to help.`;
-  } else if (/^(bye|goodbye|see you|cya|take care|have a good day|good night|bye bye|byebye)\b/i.test(qLower)) {
-    aiResponseText = `Goodbye! Have a wonderful day.`;
-  } else if (/^(ok|okay|cool|got it|understood|great|awesome|nice|perfect|alright)\b/i.test(qLower)) {
-    aiResponseText = `Awesome! What would you like to explore next?`;
-  } else if (qLower.includes('capital') && qLower.includes('india')) {
-    aiResponseText = `The capital of India is New Delhi.`;
+    const assistantMessage: TutorMessage = {
+      id: `msg-${Date.now() + 1}-a`,
+      role: 'assistant',
+      content: tutorResult.response,
+      explanationMode: normalizedMode,
+      intent: tutorResult.intent,
+      timestamp: nowTime,
+    };
+
+    const updatedMessages = [...historyMessages, userMessage, assistantMessage];
+    const convId =
+      existingConv?.id ||
+      `conv-${courseId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const convTitle =
+      existingConv?.title ||
+      question.trim().replace(/\s+/g, ' ').slice(0, 48) + (question.trim().length > 48 ? '...' : '');
+
+    const savedConv = saveTutorConversation({
+      id: convId,
+      title: convTitle,
+      userId: user.id,
+      courseId,
+      courseTitle,
+      chapterTitle,
+      messages: updatedMessages.slice(-80),
+      createdAt: existingConv?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    return res.json({
+      response: tutorResult.response,
+      reply: tutorResult.response,
+      intent: tutorResult.intent,
+      explanationMode: normalizedMode,
+      usedCourseContext: tutorResult.usedCourseContext,
+      provider: tutorResult.provider,
+      model: tutorResult.model,
+      conversationId: savedConv.id,
+      conversation: savedConv,
+    });
+  } catch (err) {
+    return sendTutorErrorJson(res, err);
+  }
+});
+
+// POST /api/tutor/chat/stream - SSE Streaming ChatGPT-style endpoint (supports fresh messages and regeneration)
+app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  if (!checkTutorRateLimit(`tutor:${user.id}`)) {
+    return res.status(429).json({
+      error: 'Too many requests sent in a short time. Please wait a few seconds before sending another message.',
+      code: 'QUOTA_EXCEEDED',
+      retryable: true,
+    });
   }
 
-  // 1. Try Gemini 3.8 Flash multimodal reasoning with multi-turn history
-  if (!aiResponseText && ai && !isGeminiModelOnCooldown('gemini-4-hydrogen')) {
-    try {
-      const modeInstruction = explanationMode === 'simple'
-        ? 'Give an intuitive, crystal-clear explanation using accessible analogies. Break down difficult concepts into plain English without losing technical accuracy.'
-        : explanationMode === 'detailed'
-        ? 'Provide an in-depth, university-grade academic breakdown covering definitions, theoretical underpinnings, architectural mechanisms, formulas, and common pitfalls.'
-        : 'Provide practical, production-quality runnable code examples with step-by-step comments, expected output, and edge case handling.';
+  const {
+    conversationId,
+    courseId = 'general',
+    chapterTitle = '',
+    question,
+    explanationMode = 'simple',
+    codeContext = '',
+    newChat = false,
+    regenerate = false,
+    modePreference,
+  } = req.body || {};
 
-      const contextSection = course
-        ? `Context:\nCourse: "${courseTitle}" (${courseCategory})\nChapter: "${chapterTitle || 'General Curriculum'}"\n${chapterNotes ? `Available lecture notes excerpt:\n${chapterNotes.slice(0, 1500)}` : ''}`
-        : `Context: General Knowledge & Mentorship Mode.\nThe student is asking a general question. Answer across any subject (geography, current affairs, science, politics, coding, mathematics, philosophy) accurately and naturally without forcing Computer Science or database concepts.`;
+  const normalizedMode: ExplanationMode =
+    explanationMode === 'detailed'
+      ? 'detailed'
+      : explanationMode === 'practical'
+      ? 'practical'
+      : 'simple';
 
-      const systemInstruction = `You are AlphaWave AI Tutor, an intelligent, friendly, natural conversational AI learning assistant (like ChatGPT or Gemini).
+  let existingConv = newChat
+    ? undefined
+    : conversationId
+    ? getTutorConversationById(user.id, String(conversationId))
+    : getTutorConversation(user.id, courseId);
 
-MANDATORY CONVERSATION RULES:
-1. Detect greetings, casual conversation, thanks, goodbyes, and general conversational messages:
-   - "Hii" / "Hello" -> "Hello! 👋 How can I help you today?"
-   - "How are you?" -> "I'm doing great! Thanks for asking. What would you like to explore today?"
-   - "Thank you." -> "You're welcome! Happy to help."
-   - "Bye." -> "Goodbye! Have a wonderful day."
-2. Respond naturally to simple messages without generating academic explanations.
-3. Never describe greetings such as Hii, Hello, Hey, or Good Morning as technical concepts.
-4. Do not force every response into predefined educational sections.
-5. Do not automatically generate headings such as Core Concept, Key Characteristics, Applications, and Next Steps.
-6. Do not automatically display unrelated exam questions or technical suggestions.
-7. Do not assume every user question is related to Computer Science.
-8. Answer the exact question the user asks. (E.g. "What is the capital of India?" -> "The capital of India is New Delhi.")
-9. Maintain conversation context for follow-up questions.
-10. Use natural, readable formatting according to the question.
+  let targetQuestion = typeof question === 'string' ? question.trim() : '';
+  let targetCodeContext = typeof codeContext === 'string' ? codeContext.trim() : '';
+  let historyMessages: TutorMessage[] = existingConv?.messages || [];
+  let userMsgIndex = -1;
 
-${contextSection}`;
-
-      // Build multi-turn contents array
-      const contents: any[] = [];
-
-      // Include up to last 8 conversation turns for rich conversational memory
-      const recentTurns = historyMessages.slice(-8);
-      recentTurns.forEach(m => {
-        contents.push({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content + (m.codeSnippet ? `\n\`\`\`\n${m.codeSnippet}\n\`\`\`` : '') }],
-        });
-      });
-
-      // Append current user prompt
-      const currentPromptText = `${question}${codeContext ? `\n\nStudent Attached Code:\n\`\`\`\n${codeContext}\n\`\`\`` : ''}`;
-      contents.push({
-        role: 'user',
-        parts: [{ text: currentPromptText }],
-      });
-
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents,
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
-        }),
-        8000
-      );
-
-      aiResponseText = response.text || '';
-    } catch (err: any) {
-      if (isGeminiQuotaError(err)) {
-        markGeminiModelCooldown('gemini-4-hydrogen', err);
-      } else {
-        console.info('[AI Tutor Notice - using pedagogical engine]:', err?.message?.slice(0, 140));
-      }
+  if (regenerate) {
+    if (!existingConv || existingConv.messages.length === 0) {
+      return res.status(404).json({ error: 'No conversation found to regenerate.' });
+    }
+    const lastUserIdx = [...existingConv.messages].reverse().findIndex((m) => m.role === 'user');
+    if (lastUserIdx === -1) {
+      return res.status(400).json({ error: 'No user prompt found in this conversation.' });
+    }
+    userMsgIndex = existingConv.messages.length - 1 - lastUserIdx;
+    const lastUserMsg = existingConv.messages[userMsgIndex];
+    targetQuestion = lastUserMsg.content;
+    targetCodeContext = lastUserMsg.codeSnippet || '';
+    historyMessages = existingConv.messages.slice(0, userMsgIndex);
+  } else {
+    if (!targetQuestion) {
+      return res.status(400).json({ error: 'Please enter a question before sending.' });
+    }
+    if (targetQuestion.length > MAX_TUTOR_QUESTION_LEN) {
+      return res.status(400).json({ error: `Message is too long (max ${MAX_TUTOR_QUESTION_LEN} characters).` });
     }
   }
 
-  // 2. High-Yield Multi-Subject Pedagogical Fallback Engine (Guarantees zero generic repetition)
-  if (!aiResponseText) {
-    const pedagogical = generatePedagogicalResponse(
-      question,
-      courseTitle,
-      chapterTitle,
-      explanationMode as any,
-      codeContext,
-      historyMessages
-    );
-    aiResponseText = pedagogical.text;
-    codeSnippet = pedagogical.codeSnippet;
+  let client: GoogleGenAI;
+  try {
+    client = getLiveGeminiClient();
+  } catch (err) {
+    return sendTutorErrorJson(res, err);
   }
 
-  // Save both turns persistently to conversation history
-  const userMessage: TutorMessage = {
-    id: `msg-${Date.now()}-u`,
-    role: 'user',
-    content: question,
-    codeSnippet: codeContext || undefined,
-    explanationMode: explanationMode as any,
-    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-  };
+  const resolvedCourseId = existingConv?.courseId || courseId;
+  const isGeneralMode = !resolvedCourseId || resolvedCourseId === 'general';
+  const course = !isGeneralMode ? getCourseById(resolvedCourseId) : null;
+  const userPDFs = getPDFDocumentsForUser(user.id);
+  const resolvedChapter = chapterTitle || existingConv?.chapterTitle || '';
+  const courseContext = buildTutorCourseContext(course, resolvedChapter, userPDFs);
+  const courseTitle = courseContext?.courseTitle || 'General Knowledge & Mentorship';
 
-  const assistantMessage: TutorMessage = {
-    id: `msg-${Date.now()}-a`,
-    role: 'assistant',
-    content: aiResponseText,
-    explanationMode: explanationMode as any,
-    codeSnippet,
-    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-  };
-
-  const updatedMessages = [...historyMessages, userMessage, assistantMessage];
-
-  const savedConv = saveTutorConversation({
-    id: existingConv?.id || `conv-${user.id}-${courseId}`,
-    userId: user.id,
-    courseId,
-    courseTitle,
-    chapterTitle,
-    messages: updatedMessages.slice(-60), // keep last 60 messages
-    updatedAt: new Date().toISOString(),
+  const abortController = new AbortController();
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
   });
 
-  return res.json({
-    response: aiResponseText,
-    reply: aiResponseText,
-    explanationMode,
-    codeSnippet,
-    conversationId: savedConv.id,
-  });
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeSse = (payload: Record<string, unknown>) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  let streamedText = '';
+  const convId =
+    existingConv?.id ||
+    `conv-${resolvedCourseId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const convTitle =
+    existingConv?.title ||
+    targetQuestion.replace(/\s+/g, ' ').slice(0, 48) + (targetQuestion.length > 48 ? '...' : '');
+
+  try {
+    const tutorResult = await streamTutorReply(
+      {
+        question: targetQuestion,
+        explanationMode: normalizedMode,
+        codeContext: targetCodeContext || undefined,
+        historyMessages,
+        courseContext,
+        regenerate: Boolean(regenerate),
+        modePreference: modePreference === 'general' || modePreference === 'course' ? modePreference : undefined,
+        signal: abortController.signal,
+      },
+      {
+        onMeta: (meta) => {
+          writeSse({
+            type: 'meta',
+            conversationId: convId,
+            intent: meta.intent,
+            explanationMode: meta.explanationMode,
+            usedCourseContext: meta.usedCourseContext,
+            model: meta.model,
+          });
+        },
+        onChunk: (delta, accumulated) => {
+          streamedText = accumulated;
+          writeSse({
+            type: 'delta',
+            text: delta,
+            accumulated,
+          });
+        },
+      },
+      client
+    );
+
+    const finalResponseText = tutorResult.response || streamedText.trim();
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    if (finalResponseText) {
+      const assistantMessage: TutorMessage = {
+        id: `msg-${Date.now() + 1}-a`,
+        role: 'assistant',
+        content: finalResponseText,
+        explanationMode: normalizedMode,
+        intent: tutorResult.intent,
+        timestamp: nowTime,
+      };
+
+      const updatedMessages = regenerate && existingConv
+        ? [...existingConv.messages.slice(0, userMsgIndex + 1), assistantMessage]
+        : [
+            ...historyMessages,
+            {
+              id: `msg-${Date.now()}-u`,
+              role: 'user' as const,
+              content: targetQuestion,
+              codeSnippet: targetCodeContext || undefined,
+              explanationMode: normalizedMode,
+              intent: tutorResult.intent,
+              timestamp: nowTime,
+            },
+            assistantMessage,
+          ];
+
+      const savedConv = saveTutorConversation({
+        id: convId,
+        title: convTitle,
+        userId: user.id,
+        courseId: resolvedCourseId,
+        courseTitle,
+        chapterTitle: resolvedChapter,
+        messages: updatedMessages.slice(-80),
+        createdAt: existingConv?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      writeSse({
+        type: 'done',
+        response: finalResponseText,
+        intent: tutorResult.intent,
+        explanationMode: normalizedMode,
+        usedCourseContext: tutorResult.usedCourseContext,
+        provider: 'gemini',
+        model: tutorResult.model,
+        conversationId: savedConv.id,
+        conversation: savedConv,
+      });
+    } else if (clientClosed && streamedText.trim()) {
+      // Persist partial generation if user clicked Stop after some tokens arrived
+      const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const assistantMessage: TutorMessage = {
+        id: `msg-${Date.now() + 1}-a`,
+        role: 'assistant',
+        content: streamedText.trim(),
+        explanationMode: normalizedMode,
+        timestamp: nowStr,
+      };
+      const updatedMessages = regenerate && existingConv
+        ? [...existingConv.messages.slice(0, userMsgIndex + 1), assistantMessage]
+        : [
+            ...historyMessages,
+            {
+              id: `msg-${Date.now()}-u`,
+              role: 'user' as const,
+              content: targetQuestion,
+              codeSnippet: targetCodeContext || undefined,
+              explanationMode: normalizedMode,
+              timestamp: nowStr,
+            },
+            assistantMessage,
+          ];
+      saveTutorConversation({
+        id: convId,
+        title: convTitle,
+        userId: user.id,
+        courseId: resolvedCourseId,
+        courseTitle,
+        chapterTitle: resolvedChapter,
+        messages: updatedMessages.slice(-80),
+        createdAt: existingConv?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    if (classified.code !== 'ABORTED') {
+      writeSse({
+        type: 'error',
+        code: classified.code,
+        error: classified.message,
+        retryable: classified.retryable,
+      });
+    }
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
 });
 
-// DELETE /api/tutor/conversations/:courseId - Clear conversation history (Requirement 3.E)
+// POST /api/tutor/regenerate - Regenerate the last assistant response in a conversation (strictly Gemini)
+app.post('/api/tutor/regenerate', authenticateUser, async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  if (!checkTutorRateLimit(`tutor:${user.id}`)) {
+    return res.status(429).json({
+      error: 'Too many requests sent in a short time. Please wait briefly before retrying.',
+      code: 'QUOTA_EXCEEDED',
+      retryable: true,
+    });
+  }
+
+  const {
+    conversationId,
+    courseId = 'general',
+    chapterTitle = '',
+    explanationMode = 'simple',
+    modePreference,
+  } = req.body || {};
+
+  const existingConv = conversationId
+    ? getTutorConversationById(user.id, String(conversationId))
+    : getTutorConversation(user.id, courseId);
+
+  if (!existingConv || existingConv.messages.length === 0) {
+    return res.status(404).json({ error: 'No conversation found to regenerate.' });
+  }
+
+  const lastUserIdx = [...existingConv.messages].reverse().findIndex(m => m.role === 'user');
+  if (lastUserIdx === -1) {
+    return res.status(400).json({ error: 'No user prompt found in this conversation.' });
+  }
+  const userMsgIndex = existingConv.messages.length - 1 - lastUserIdx;
+  const lastUserMsg = existingConv.messages[userMsgIndex];
+  const priorHistory = existingConv.messages.slice(0, userMsgIndex);
+
+  const normalizedMode: ExplanationMode =
+    explanationMode === 'detailed'
+      ? 'detailed'
+      : explanationMode === 'practical'
+      ? 'practical'
+      : 'simple';
+
+  const resolvedCourseId = existingConv.courseId || courseId;
+  const course = resolvedCourseId && resolvedCourseId !== 'general' ? getCourseById(resolvedCourseId) : null;
+  const userPDFs = getPDFDocumentsForUser(user.id);
+  const courseContext = buildTutorCourseContext(course, chapterTitle || existingConv.chapterTitle, userPDFs);
+
+  try {
+    const client = getLiveGeminiClient();
+    const tutorResult = await generateTutorReply(
+      {
+        question: lastUserMsg.content,
+        explanationMode: normalizedMode,
+        codeContext: lastUserMsg.codeSnippet,
+        historyMessages: priorHistory,
+        courseContext,
+        regenerate: true,
+        modePreference: modePreference === 'general' || modePreference === 'course' ? modePreference : undefined,
+      },
+      client
+    );
+
+    const regeneratedAssistant: TutorMessage = {
+      id: `msg-${Date.now()}-a`,
+      role: 'assistant',
+      content: tutorResult.response,
+      explanationMode: normalizedMode,
+      intent: tutorResult.intent,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+
+    const updatedMessages = [...existingConv.messages.slice(0, userMsgIndex + 1), regeneratedAssistant];
+    const savedConv = saveTutorConversation({
+      ...existingConv,
+      messages: updatedMessages,
+      updatedAt: new Date().toISOString(),
+    });
+
+    return res.json({
+      response: tutorResult.response,
+      reply: tutorResult.response,
+      intent: tutorResult.intent,
+      explanationMode: normalizedMode,
+      usedCourseContext: tutorResult.usedCourseContext,
+      provider: 'gemini',
+      model: tutorResult.model,
+      conversationId: savedConv.id,
+      conversation: savedConv,
+    });
+  } catch (err) {
+    return sendTutorErrorJson(res, err);
+  }
+});
+
+// DELETE /api/tutor/conversations/:courseId - Clear conversation by ID or courseId
 app.delete('/api/tutor/conversations/:courseId', authenticateUser, (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
@@ -8842,19 +9405,212 @@ app.delete('/api/tutor/conversations/:courseId', authenticateUser, (req: Request
   return res.json({ success: true, message: 'Conversation history cleared successfully.' });
 });
 
-// POST /api/tutor/ask - Alias for in-lecture doubt solving
+// POST /api/tutor/ask - Context-aware in-lecture doubt solver powered strictly by Gemini
 app.post('/api/tutor/ask', async (req: Request, res: Response) => {
-  const { question, courseTitle = 'Course', chapterTitle = '', explanationStyle = 'simple' } = req.body;
-  const explanationMode = explanationStyle === 'detailed' ? 'detailed' : explanationStyle === 'practical' ? 'practical' : 'simple';
+  const rateKey = `ask:${req.ip || 'anon'}`;
+  if (!checkTutorRateLimit(rateKey)) {
+    return res.status(429).json({
+      error: 'Too many requests sent. Please wait briefly before asking again.',
+      code: 'QUOTA_EXCEEDED',
+      retryable: true,
+    });
+  }
 
-  const pedagogical = generatePedagogicalResponse(
-    question,
-    courseTitle,
-    chapterTitle,
-    explanationMode as any
-  );
+  const {
+    question = '',
+    courseId = '',
+    courseTitle = 'Course',
+    chapterTitle = '',
+    conceptContext = '',
+    explanationStyle = 'simple',
+    history = [],
+  } = req.body || {};
 
-  return res.json({ reply: pedagogical.text, response: pedagogical.text });
+  const trimmedQuestion = String(question || '').trim();
+  if (!trimmedQuestion) {
+    return res.status(400).json({ error: 'Please enter a question.' });
+  }
+  if (trimmedQuestion.length > MAX_TUTOR_QUESTION_LEN) {
+    return res.status(400).json({ error: `Question exceeds ${MAX_TUTOR_QUESTION_LEN} characters.` });
+  }
+
+  const normalizedMode: ExplanationMode =
+    explanationStyle === 'detailed'
+      ? 'detailed'
+      : explanationStyle === 'practical'
+      ? 'practical'
+      : 'simple';
+
+  const course = courseId ? getCourseById(String(courseId)) : null;
+  const courseContext = course
+    ? buildTutorCourseContext(course, chapterTitle)
+    : {
+        courseId: courseId || 'lecture-modal',
+        courseTitle,
+        chapterTitle,
+        chapterNotes: conceptContext || undefined,
+      };
+
+  const historyMessages: TutorMessage[] = Array.isArray(history)
+    ? history
+        .filter((m: any) => m && typeof m.text === 'string' && m.text.trim())
+        .slice(-16)
+        .map((m: any, idx: number) => ({
+          id: `hist-${idx}`,
+          role: m.sender === 'tutor' || m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
+          content: String(m.text || m.content),
+          timestamp: '',
+        }))
+    : [];
+
+  try {
+    const client = getLiveGeminiClient();
+    const tutorResult = await generateTutorReply(
+      {
+        question: trimmedQuestion,
+        explanationMode: normalizedMode,
+        historyMessages,
+        courseContext,
+      },
+      client
+    );
+
+    return res.json({
+      reply: tutorResult.response,
+      response: tutorResult.response,
+      intent: tutorResult.intent,
+      usedCourseContext: tutorResult.usedCourseContext,
+      provider: 'gemini',
+      model: tutorResult.model,
+    });
+  } catch (err) {
+    return sendTutorErrorJson(res, err);
+  }
+});
+
+// POST /api/tutor/ask/stream - Streaming SSE endpoint for in-lecture Doubt Solver modal
+app.post('/api/tutor/ask/stream', async (req: Request, res: Response) => {
+  const rateKey = `ask:${req.ip || 'anon'}`;
+  if (!checkTutorRateLimit(rateKey)) {
+    return res.status(429).json({
+      error: 'Too many requests sent. Please wait briefly before asking again.',
+      code: 'QUOTA_EXCEEDED',
+      retryable: true,
+    });
+  }
+
+  const {
+    question = '',
+    courseId = '',
+    courseTitle = 'Course',
+    chapterTitle = '',
+    conceptContext = '',
+    explanationStyle = 'simple',
+    history = [],
+  } = req.body || {};
+
+  const trimmedQuestion = String(question || '').trim();
+  if (!trimmedQuestion) {
+    return res.status(400).json({ error: 'Please enter a question.' });
+  }
+  if (trimmedQuestion.length > MAX_TUTOR_QUESTION_LEN) {
+    return res.status(400).json({ error: `Question exceeds ${MAX_TUTOR_QUESTION_LEN} characters.` });
+  }
+
+  let client: GoogleGenAI;
+  try {
+    client = getLiveGeminiClient();
+  } catch (err) {
+    return sendTutorErrorJson(res, err);
+  }
+
+  const normalizedMode: ExplanationMode =
+    explanationStyle === 'detailed'
+      ? 'detailed'
+      : explanationStyle === 'practical'
+      ? 'practical'
+      : 'simple';
+
+  const course = courseId ? getCourseById(String(courseId)) : null;
+  const courseContext = course
+    ? buildTutorCourseContext(course, chapterTitle)
+    : {
+        courseId: courseId || 'lecture-modal',
+        courseTitle,
+        chapterTitle,
+        chapterNotes: conceptContext || undefined,
+      };
+
+  const historyMessages: TutorMessage[] = Array.isArray(history)
+    ? history
+        .filter((m: any) => m && typeof m.text === 'string' && m.text.trim())
+        .slice(-16)
+        .map((m: any, idx: number) => ({
+          id: `hist-${idx}`,
+          role: m.sender === 'tutor' || m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
+          content: String(m.text || m.content),
+          timestamp: '',
+        }))
+    : [];
+
+  const abortController = new AbortController();
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
+  });
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeSse = (payload: Record<string, unknown>) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  try {
+    const result = await streamTutorReply(
+      {
+        question: trimmedQuestion,
+        explanationMode: normalizedMode,
+        historyMessages,
+        courseContext,
+        signal: abortController.signal,
+      },
+      {
+        onMeta: (meta) => writeSse({ type: 'meta', ...meta }),
+        onChunk: (delta, accumulated) => writeSse({ type: 'delta', text: delta, accumulated }),
+      },
+      client
+    );
+    writeSse({
+      type: 'done',
+      response: result.response,
+      reply: result.response,
+      usedCourseContext: result.usedCourseContext,
+      model: result.model,
+    });
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    if (classified.code !== 'ABORTED') {
+      writeSse({
+        type: 'error',
+        code: classified.code,
+        error: classified.message,
+        retryable: classified.retryable,
+      });
+    }
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
 });
 
 
@@ -8875,7 +9631,7 @@ app.get('/api/admin/stats', authenticateUser, authenticateAdmin, (_req: Request,
     systemStatus: {
       serverTime: new Date().toISOString(),
       adminEmailConfigured: !!getAdminEmail(),
-      geminiConnected: !!ai,
+      geminiConnected: Boolean(getConfiguredGeminiKey()),
       youtubeApiConfigured: !!(YOUTUBE_API_KEY && YOUTUBE_API_KEY.startsWith('AIzaSy')),
       databaseEngine: 'Local Persistent JSON Storage',
       totalUsersCount: telemetry.stats.totalUsers,
@@ -8969,8 +9725,13 @@ app.post('/api/video/analyze', authenticateUser, async (req: Request, res: Respo
         });
       }
 
+      const transcriptSection = audioTranscriptSnippet.trim()
+        ? `\nSPOKEN / AUDIO TRANSCRIPT SNIPPET:\n${audioTranscriptSnippet.trim().slice(0, 3000)}\n\nCompare spoken transcript against visual slide/board frames and report spokenVsVisualAlignment.`
+        : `\nSPOKEN / AUDIO TRANSCRIPT SNIPPET:\n(No audio transcript provided — analyze visual frames carefully and note that spoken transcript was unavailable.)`;
+
       const prompt = `You are a distinguished university dean, computer science department head, and lecture video analyst.
-Carefully inspect these video lecture frames, slide headings, blackboard equations, code blocks, diagrams, and spoken cues.
+Carefully inspect these video lecture frames, slide headings, blackboard equations, code blocks, diagrams, and any spoken cues.
+${transcriptSection}
 
 TASK 1: LANGUAGE IDENTIFICATION (ENGLISH STRICT REQUIREMENT)
 - Detect the language of the lecture slides, annotations, and spoken content.
@@ -8980,46 +9741,36 @@ TASK 1: LANGUAGE IDENTIFICATION (ENGLISH STRICT REQUIREMENT)
   "error": "Non-English lecture detected (<Language Name>). Only English-language lectures are accepted."
 
 TASK 2: PRECISE ACADEMIC SUBJECT CLASSIFICATION
-You must classify the lecture into EXACTLY ONE of the following approved academic subjects:
-- "DBMS"
-- "Computer Networks"
-- "Operating Systems"
-- "Computer Vision"
-- "Data Structures and Algorithms"
-- "Python Programming"
-- "Java Programming"
-- "Software Engineering"
-- "Artificial Intelligence"
-- "Machine Learning"
+You must classify the lecture into the exact matching academic subject ("DBMS", "Computer Networks", "Operating Systems", "Computer Vision", "Data Structures and Algorithms", "Python Programming", "Java Programming", "Software Engineering", "Artificial Intelligence", "Machine Learning", or "Other Academic" if none match—do NOT force unrelated videos into DBMS or Python).
 
 CRITICAL CLASSIFICATION BOUNDARIES (DO NOT CONFUSE SUBJECTS):
-- "DBMS" (Database Management Systems): If the lecture covers Database Normalization (1NF, 2NF, 3NF, BCNF), Functional Dependencies, Relational Schema Tables, SQL queries (SELECT, JOIN, GROUP BY), ER diagrams (Entities, Attributes, Relationships), Primary Keys, Foreign Keys, Candidate Keys, ACID properties, or Transaction schedules -> CLASSIFY AS "DBMS".
-  DO NOT classify this as Python Programming or general programming, even if code or programming terms appear.
-- "Computer Networks": If the video covers OSI 7 Layers, TCP/IP, IP Addressing, Subnet Masks, Routers, Switches, Packet headers, or Routing protocols -> CLASSIFY AS "Computer Networks".
-- "Operating Systems": If the video covers Process States, CPU Scheduling (Round-Robin, SJF, FCFS), Deadlocks (Coffman conditions, Banker's Algorithm), Paging, Virtual Memory, or Semaphores -> CLASSIFY AS "Operating Systems".
-- "Computer Vision": If the video covers Image convolution, Filters, Edge detection, SIFT, YOLO, or CNN feature maps -> CLASSIFY AS "Computer Vision".
-- "Data Structures and Algorithms": If the video covers Arrays, Linked Lists, Stacks, Queues, Binary Trees, Graphs, Sorting, or Big-O complexity -> CLASSIFY AS "Data Structures and Algorithms".
-- "Python Programming": If the video specifically teaches Python syntax, def functions, list comprehensions, or Python standard library -> CLASSIFY AS "Python Programming".
-- "Java Programming": If the video specifically teaches Java syntax, JVM, Java OOP, classes, or interfaces -> CLASSIFY AS "Java Programming".
-- "Software Engineering": If the video covers SDLC, Agile, Scrum, Design Patterns, SOLID principles, or UML -> CLASSIFY AS "Software Engineering".
-- "Artificial Intelligence": If the video covers Search algorithms (A*, BFS, DFS), Heuristics, Knowledge Representation, or Minimax -> CLASSIFY AS "Artificial Intelligence".
-- "Machine Learning": If the video covers Supervised/Unsupervised learning, Regression, Classification, Neural Networks, or Gradient Descent -> CLASSIFY AS "Machine Learning".
+- "DBMS": Normalization (1NF-BCNF), Functional Dependencies, SQL, ER diagrams, ACID -> "DBMS".
+- "Computer Networks": OSI 7 Layers, TCP/IP, IP Addressing, Subnet Masks, Routing -> "Computer Networks".
+- "Operating Systems": Process States, CPU Scheduling, Deadlocks, Paging, Semaphores -> "Operating Systems".
+- "Computer Vision": Image convolution, Filters, Edge detection, SIFT, YOLO, CNN -> "Computer Vision".
+- "Data Structures and Algorithms": Arrays, Linked Lists, Trees, Graphs, Sorting, Big-O -> "Data Structures and Algorithms".
+- "Python Programming": Python syntax, def functions, list comprehensions -> "Python Programming".
+- "Java Programming": Java syntax, JVM, Java OOP -> "Java Programming".
+- "Software Engineering": SDLC, Agile, Scrum, Design Patterns, SOLID -> "Software Engineering".
+- "Artificial Intelligence": Search algorithms (A*, BFS, DFS), Heuristics, Minimax -> "Artificial Intelligence".
+- "Machine Learning": Supervised/Unsupervised learning, Regression, Neural Networks, Gradient Descent -> "Machine Learning".
 
 TASK 3: IN-DEPTH EDUCATIONAL SUMMARY & NOTES
 Extract exact visual evidence from the frames (e.g. table names, equations, diagrams).
-Write a 300+ word detailed academic lecture summary strictly explaining what was presented in this video.
-Generate structured Markdown study notes and 5 assessment questions (3 MCQs, 2 written).
+Write a concise, truthful academic lecture summary strictly explaining what was presented.
+Generate structured Markdown study notes and practice questions.
 
 Respond in JSON conforming to this schema:
 {
   "isEnglish": true,
   "detectedLanguage": "English",
   "languageConfidence": 99,
-  "subject": "DBMS" | "Computer Networks" | "Operating Systems" | "Computer Vision" | "Data Structures and Algorithms" | "Python Programming" | "Java Programming" | "Software Engineering" | "Artificial Intelligence" | "Machine Learning",
+  "subject": string,
   "moduleName": string,
   "specificTopic": string,
   "lectureTitle": string,
-  "confidenceScore": number (80-100),
+  "confidenceScore": number,
+  "spokenVsVisualAlignment": string,
   "visualEvidence": string[],
   "keyConcepts": string[],
   "detailedSummary": string,
@@ -9634,49 +10385,67 @@ def process_data(records: list[dict], *args, debug: bool = False, **kwargs) -> l
         ],
       };
     }
-    // Default fallback
+    // Honest unrecognized fallback (no hardcoded DBMS default)
     else {
+      const cleanTopicLabel = fileName.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ').trim() || 'Uploaded Lecture Video';
+      const hasTranscriptText = audioTranscriptSnippet.trim().length > 25;
       analysisResult = {
         isEnglish: true,
         detectedLanguage: 'English',
-        languageConfidence: 95,
-        subject: 'DBMS',
-        moduleName: 'Module 1: Database Management Systems',
-        specificTopic: 'Relational Database Architecture & Query Fundamentals',
-        lectureTitle: 'Introduction to Relational Databases & SQL Schema Design',
-        confidenceScore: 92,
-        visualEvidence: ['Relational table columns, rows and primary keys'],
-        keyConcepts: ['Relational Schema', 'Primary Key', 'Foreign Key', 'SQL Queries'],
-        detailedSummary: 'This lecture introduces relational database systems, schema organization, table keys, and data integrity constraints.',
-        structuredNotes: '# Relational Database Systems\n## Core Concepts\nTables, schemas, primary keys, and SQL query structure.',
-        practiceQuestions: [
-          {
-            id: 'gen-q1',
-            type: 'mcq',
-            question: 'What is the role of a primary key in a relational database table?',
-            options: ['Encrypts the table', 'Uniquely identifies each row record', 'Sorts records randomly', 'Stores text files'],
-            correctAnswerIndex: 1,
-            explanation: 'A primary key uniquely identifies each record in a relational database table.',
-          },
-        ],
+        languageConfidence: hasTranscriptText ? 88 : 70,
+        subject: 'General Academic',
+        moduleName: 'Uploaded Video Inspection',
+        specificTopic: cleanTopicLabel,
+        lectureTitle: cleanTopicLabel,
+        confidenceScore: hasTranscriptText && validFrames.length > 0 ? 74 : hasTranscriptText || validFrames.length > 0 ? 58 : 40,
+        visualEvidence: validFrames.length > 0
+          ? [`Extracted ${validFrames.length} keyframe(s) from "${fileName}" for inspection.`]
+          : ['No readable keyframes or slide text extracted.'],
+        keyConcepts: hasTranscriptText
+          ? audioTranscriptSnippet.split(/\s+/).filter(w => w.length > 5).slice(0, 5)
+          : [cleanTopicLabel],
+        detailedSummary: hasTranscriptText
+          ? `Analyzed the uploaded video "${fileName}" using the available spoken transcript snippet and ${validFrames.length} visual keyframe(s). Because no pre-indexed domain syllabus matched unambiguously without multimodal AI transcription, results are marked for review.`
+          : `Uploaded video "${fileName}" (${validFrames.length} keyframe(s) extracted) did not include an audio transcript or recognized domain keywords. Analysis is incomplete until spoken audio or readable slide text is available.`,
+        structuredNotes: `# ${cleanTopicLabel}\n\n- **Source File**: ${fileName}\n- **Keyframes Extracted**: ${validFrames.length}\n- **Transcript Status**: ${hasTranscriptText ? 'Spoken snippet captured' : 'Unavailable — upload a lecture with clear audio captions/narration or configure Gemini multimodal key for deeper frame OCR.'}`,
+        practiceQuestions: [],
+        analysisStatus: hasTranscriptText && validFrames.length > 0 ? 'complete' : 'incomplete_no_transcript',
       };
     }
   }
 
+  const hasAudioTranscript = typeof audioTranscriptSnippet === 'string' && audioTranscriptSnippet.trim().length > 15;
+  const computedAlignment =
+    analysisResult.spokenVsVisualAlignment ||
+    (hasAudioTranscript && validFrames.length > 0
+      ? `Spoken transcript snippet and ${validFrames.length} extracted visual frame(s) both analyzed.`
+      : hasAudioTranscript
+      ? 'Spoken transcript analyzed (no visual frames supplied).'
+      : validFrames.length > 0
+      ? 'Visual slide/keyframe analysis completed (no spoken audio transcript extracted from video file).'
+      : 'Metadata-only inspection (no visual frames or audio transcript available).');
+
+  const computedAnalysisStatus =
+    analysisResult.analysisStatus ||
+    (validFrames.length > 0 || hasAudioTranscript ? 'complete' : 'incomplete_no_transcript');
+
   // Retrieve strictly English-language verified recommended videos matching this exact subject & topic
-  const videoRec = await recommendVideosForChapter(
-    {
-      courseTopic: analysisResult.subject || analysisResult.specificTopic,
-      category: 'Education',
-      chapterTitle: analysisResult.specificTopic || analysisResult.lectureTitle || analysisResult.subject,
-      importantConcepts: analysisResult.keyConcepts || [],
-      language: 'English',
-      limit: 3,
-    },
-    new Set(),
-    { ai, youtubeApiKey: YOUTUBE_API_KEY }
-  );
-  const matchedVideos = videoRec.approvedVideos.slice(0, 3);
+  const videoRec =
+    analysisResult.subject && analysisResult.subject !== 'General Academic'
+      ? await recommendVideosForChapter(
+          {
+            courseTopic: analysisResult.subject || analysisResult.specificTopic,
+            category: 'Education',
+            chapterTitle: analysisResult.specificTopic || analysisResult.lectureTitle || analysisResult.subject,
+            importantConcepts: analysisResult.keyConcepts || [],
+            language: 'English',
+            limit: 3,
+          },
+          new Set(),
+          { ai, youtubeApiKey: YOUTUBE_API_KEY }
+        )
+      : { approvedVideos: [] };
+  const matchedVideos = (videoRec.approvedVideos || []).slice(0, 3);
 
   const fullAnalysis = {
     id: 'va_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 7),
@@ -9688,16 +10457,19 @@ def process_data(records: list[dict], *args, debug: bool = False, **kwargs) -> l
     isEnglish: analysisResult.isEnglish !== false,
     detectedLanguage: analysisResult.detectedLanguage || 'English',
     languageConfidence: analysisResult.languageConfidence || 98,
-    subject: analysisResult.subject || 'DBMS',
+    subject: analysisResult.subject || 'General Academic',
     moduleName: analysisResult.moduleName || 'Academic Lecture Module',
     specificTopic: analysisResult.specificTopic || 'Lecture Topic',
     lectureTitle: analysisResult.lectureTitle || fileName.replace(/\.[^/.]+$/, ''),
-    confidenceScore: analysisResult.confidenceScore || 96,
+    confidenceScore: analysisResult.confidenceScore ?? 75,
     visualEvidence: analysisResult.visualEvidence || [],
     keyConcepts: analysisResult.keyConcepts || [],
     detailedSummary: analysisResult.detailedSummary || '',
     structuredNotes: analysisResult.structuredNotes || '',
     practiceQuestions: analysisResult.practiceQuestions || [],
+    transcriptSnippet: hasAudioTranscript ? audioTranscriptSnippet.trim().slice(0, 1500) : undefined,
+    spokenVsVisualAlignment: computedAlignment,
+    analysisStatus: computedAnalysisStatus,
     recommendedEnglishVideos: matchedVideos,
     analyzedAt: new Date().toISOString(),
   };

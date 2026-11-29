@@ -84,6 +84,24 @@ export interface ChapterContent {
   summary?: string;
 }
 
+export type VideoAnalysisStatus =
+  | 'complete'
+  | 'incomplete_no_transcript'
+  | 'metadata_only';
+
+export type VideoRelevanceClassification =
+  | 'Highly relevant'
+  | 'Relevant'
+  | 'Needs review'
+  | 'Reject';
+
+export interface VideoRelevanceBreakdown {
+  transcriptContentScore: number; // 0-50 (50% weight)
+  chapterTopicScore: number;      // 0-25 (25% weight)
+  metadataScore: number;          // 0-15 (15% weight)
+  educationalSuitabilityScore: number; // 0-10 (10% weight)
+}
+
 export interface EducationalVideo {
   id: string;
   videoId?: string;
@@ -98,6 +116,20 @@ export interface EducationalVideo {
   isEmbeddable?: boolean;
   matchReason?: string;
   matchCategory?: 'excellent' | 'good' | 'fair';
+  classification?: VideoRelevanceClassification;
+  detectedSubject?: string;
+  mainTopics?: string[];
+  conceptsExplained?: string[];
+  educationalLevel?: string;
+  learningObjectivesCovered?: string[];
+  videoSummary?: string;
+  analysisStatus?: VideoAnalysisStatus;
+  transcriptAvailable?: boolean;
+  misleadingTitleDetected?: boolean;
+  relevanceBreakdown?: VideoRelevanceBreakdown;
+  timestamps?: Array<{ time: string; label: string }>;
+  tags?: string[];
+  categoryName?: string;
 }
 
 export interface VideoRelevanceEvaluation {
@@ -107,6 +139,17 @@ export interface VideoRelevanceEvaluation {
   videoTitle: string;
   relevanceScore: number; // 0 to 100
   reason: string;
+  classification?: VideoRelevanceClassification;
+  detectedSubject?: string;
+  mainTopics?: string[];
+  conceptsExplained?: string[];
+  educationalLevel?: string;
+  learningObjectivesCovered?: string[];
+  shortSummary?: string;
+  transcriptAvailable?: boolean;
+  analysisStatus?: VideoAnalysisStatus;
+  misleadingTitleDetected?: boolean;
+  relevanceBreakdown?: VideoRelevanceBreakdown;
 }
 
 export type VideoRecommendation = EducationalVideo;
@@ -128,6 +171,14 @@ export interface CourseChapter {
   videoSearchQuery?: string;
   videoStatus?: 'found' | 'no_relevant_videos' | 'api_error' | 'disabled';
   videoMessage?: string;
+  videoDetectedSubject?: string;
+  videoMainTopics?: string[];
+  videoSummary?: string;
+  videoAnalysisStatus?: VideoAnalysisStatus;
+  videoTranscriptAvailable?: boolean;
+  videoClassification?: VideoRelevanceClassification;
+  videoRelevanceBreakdown?: VideoRelevanceBreakdown;
+  rejectedVideoIds?: string[];
   alternativeVideos?: EducationalVideo[];
   completed: boolean;
   isUnlocked: boolean; // Locked until previous lecture is passed with >= 75%
@@ -266,6 +317,10 @@ export interface TutorMessage {
   timestamp: string;
   codeSnippet?: string;
   conceptReferences?: string[];
+  intent?: string;
+  isError?: boolean;
+  retryQuestion?: string;
+  retryCodeContext?: string;
 }
 
 export interface TutorConversation {
@@ -274,7 +329,9 @@ export interface TutorConversation {
   courseId: string;
   courseTitle: string;
   chapterTitle?: string;
+  title?: string;
   messages: TutorMessage[];
+  createdAt?: string;
   updatedAt: string;
 }
 
@@ -351,6 +408,9 @@ export interface VideoLectureAnalysis {
     rubric?: string;
   }>;
   recommendedEnglishVideos: EducationalVideo[];
+  transcriptSnippet?: string;
+  spokenVsVisualAlignment?: string;
+  analysisStatus?: VideoAnalysisStatus;
   analyzedAt: string;
   error?: string;
 }

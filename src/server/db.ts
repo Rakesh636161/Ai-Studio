@@ -1618,16 +1618,34 @@ export function saveCertificate(cert: Certificate): Certificate {
 // AI Tutor Conversations Data Access (Module 8)
 // STRICT ISOLATION: A student sees only their own conversations
 // ----------------------------------------------------
-export function getTutorConversation(userId: string, courseId: string): TutorConversation | undefined {
-  if (!userId) return undefined;
+export function getTutorConversationsForUser(userId: string): TutorConversation[] {
+  if (!userId) return [];
+  return memoryCache.tutorConversations
+    .filter(c => c.userId === userId)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+}
+
+export function getTutorConversationById(userId: string, conversationId: string): TutorConversation | undefined {
+  if (!userId || !conversationId) return undefined;
   return memoryCache.tutorConversations.find(
-    c => c.userId === userId && c.courseId === courseId
+    c => c.userId === userId && c.id === conversationId
   );
+}
+
+export function getTutorConversation(userId: string, courseId: string, conversationId?: string): TutorConversation | undefined {
+  if (!userId) return undefined;
+  if (conversationId) {
+    const byId = getTutorConversationById(userId, conversationId);
+    if (byId) return byId;
+  }
+  return memoryCache.tutorConversations
+    .filter(c => c.userId === userId && c.courseId === courseId)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0];
 }
 
 export function saveTutorConversation(conv: TutorConversation): TutorConversation {
   const existingIdx = memoryCache.tutorConversations.findIndex(
-    c => c.userId === conv.userId && c.courseId === conv.courseId
+    c => c.userId === conv.userId && c.id === conv.id
   );
   if (existingIdx !== -1) {
     memoryCache.tutorConversations[existingIdx] = conv;
@@ -1638,10 +1656,10 @@ export function saveTutorConversation(conv: TutorConversation): TutorConversatio
   return conv;
 }
 
-export function deleteTutorConversation(userId: string, courseId: string): boolean {
+export function deleteTutorConversation(userId: string, targetIdOrCourseId: string): boolean {
   const prevLen = memoryCache.tutorConversations.length;
   memoryCache.tutorConversations = memoryCache.tutorConversations.filter(
-    c => !(c.userId === userId && c.courseId === courseId)
+    c => !(c.userId === userId && (c.id === targetIdOrCourseId || c.courseId === targetIdOrCourseId))
   );
   const changed = memoryCache.tutorConversations.length < prevLen;
   if (changed) syncToDisk();
