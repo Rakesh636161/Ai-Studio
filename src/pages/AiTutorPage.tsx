@@ -23,6 +23,7 @@ import { Course, User, TutorMessage, TutorConversation } from '../types';
 import { Sidebar } from '../components/Sidebar';
 import { Navbar } from '../components/Navbar';
 import { MarkdownView } from '../components/MarkdownView';
+import { executeTutorRequest } from '../utils/tutorStreamClient';
 
 interface AiTutorPageProps {
   user: User;
@@ -285,109 +286,56 @@ export const AiTutorPage: React.FC<AiTutorPageProps> = ({
     const isFreshSession = !activeConversationId;
 
     try {
-      const res = await fetch('/api/tutor/chat/stream', {
-        method: 'POST',
+      const requestBody = {
+        conversationId: activeConversationId || undefined,
+        newChat: !params.regenerate && isFreshSession,
+        regenerate: Boolean(params.regenerate),
+        courseId: selectedCourseId,
+        chapterTitle: selectedChapterTitle || '',
+        question: cleanQuestion,
+        explanationMode,
+        codeContext: cleanCode || undefined,
+        modePreference,
+      };
+
+      const result = await executeTutorRequest({
+        streamUrl: '/api/tutor/chat/stream',
+        fallbackUrl: params.regenerate ? '/api/tutor/regenerate' : '/api/tutor/chat',
+        body: requestBody,
         headers: {
-          'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
         signal: controller.signal,
-        body: JSON.stringify({
-          conversationId: activeConversationId || undefined,
-          newChat: !params.regenerate && isFreshSession,
-          regenerate: Boolean(params.regenerate),
-          courseId: selectedCourseId,
-          chapterTitle: selectedChapterTitle || '',
-          question: cleanQuestion,
-          explanationMode,
-          codeContext: cleanCode || undefined,
-          modePreference,
-        }),
+        onMeta: (meta) => {
+          if (meta.conversationId && !activeConversationId) {
+            setActiveConversationId(meta.conversationId);
+          }
+        },
+        onDelta: (accumulatedText) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === tempAssistantId ? { ...m, content: accumulatedText } : m
+            )
+          );
+        },
       });
 
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('text/event-stream')) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(
-          errData.error || `Gemini AI request failed (${res.status}). Check your backend configuration and retry.`
-        );
+      if (result.conversationId) {
+        setActiveConversationId(result.conversationId);
       }
-
-      if (!res.body) {
-        throw new Error('Streaming response body unavailable.');
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      let latestAccumulated = '';
-      let streamDonePayload: any = null;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-
-        let boundary = sseBuffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const rawEvent = sseBuffer.slice(0, boundary);
-          sseBuffer = sseBuffer.slice(boundary + 2);
-          boundary = sseBuffer.indexOf('\n\n');
-
-          const dataLine = rawEvent
-            .split('\n')
-            .filter((l) => l.startsWith('data:'))
-            .map((l) => l.slice(5).trim())
-            .join('');
-
-          if (!dataLine) continue;
-          let evt: any;
-          try {
-            evt = JSON.parse(dataLine);
-          } catch {
-            continue;
-          }
-
-          if (evt.type === 'meta' && evt.conversationId && !activeConversationId) {
-            setActiveConversationId(evt.conversationId);
-          } else if (evt.type === 'delta') {
-            latestAccumulated = typeof evt.accumulated === 'string'
-              ? evt.accumulated
-              : latestAccumulated + (evt.text || '');
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === tempAssistantId ? { ...m, content: latestAccumulated } : m
-              )
-            );
-          } else if (evt.type === 'error') {
-            throw new Error(evt.error || 'Gemini streaming interrupted.');
-          } else if (evt.type === 'done') {
-            streamDonePayload = evt;
-          }
-        }
-      }
-
-      if (streamDonePayload) {
-        if (streamDonePayload.conversationId) {
-          setActiveConversationId(streamDonePayload.conversationId);
-        }
-        const finalText = streamDonePayload.response || latestAccumulated;
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === tempAssistantId
-              ? {
-                  ...m,
-                  content: finalText,
-                  intent: streamDonePayload.intent,
-                  explanationMode: streamDonePayload.explanationMode || explanationMode,
-                }
-              : m
-          )
-        );
-        fetchAllConversations();
-      } else if (!latestAccumulated.trim()) {
-        throw new Error('No response received from Gemini API. Please retry.');
-      }
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === tempAssistantId
+            ? {
+                ...m,
+                content: result.answer,
+                intent: result.intent,
+                explanationMode: result.explanationMode || explanationMode,
+              }
+            : m
+        )
+      );
+      fetchAllConversations();
     } catch (err: any) {
       if (err?.name === 'AbortError') {
         // User clicked Stop — keep whatever text already streamed, or remove empty placeholder

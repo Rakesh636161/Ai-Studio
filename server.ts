@@ -112,8 +112,27 @@ import type {
 
 dotenv.config();
 
+function getCliFlagValue(flagNames: string[]): string | undefined {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    for (const flag of flagNames) {
+      if (arg === flag && argv[i + 1] && !argv[i + 1].startsWith('-')) {
+        return argv[i + 1];
+      }
+      if (arg.startsWith(`${flag}=`)) {
+        return arg.slice(flag.length + 1);
+      }
+    }
+  }
+  return undefined;
+}
+
+const cliPort = Number(getCliFlagValue(['--port', '-p']));
+const cliHost = getCliFlagValue(['--host', '-h']);
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : 0) || Number(process.env.PORT) || 3000;
+const HOST = cliHost || process.env.HOST || '0.0.0.0';
 const isProduction = process.env.NODE_ENV === 'production';
 
 // Support large JSON payloads for handwritten answer image uploads
@@ -8877,6 +8896,7 @@ function checkTutorRateLimit(key: string): boolean {
 function sendTutorErrorJson(res: Response, err: unknown) {
   const classified = classifyGeminiError(err);
   return res.status(classified.statusCode || 500).json({
+    success: false,
     error: classified.message,
     code: classified.code,
     retryable: classified.retryable,
@@ -8887,14 +8907,17 @@ function sendTutorErrorJson(res: Response, err: unknown) {
 app.get(['/api/tutor/health', '/api/ai/health'], async (req: Request, res: Response) => {
   const liveProbe = req.query.live === 'true' || req.query.live === '1';
   const status = await verifyGeminiConnection(null, { liveProbe });
-  return res.json(status);
+  return res.json({
+    success: status.connected,
+    ...status,
+  });
 });
 
 // GET /api/tutor/conversations - List all conversation sessions for current user
 app.get('/api/tutor/conversations', authenticateUser, (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   const conversations = getTutorConversationsForUser(user.id);
   return res.json({
@@ -8907,7 +8930,7 @@ app.get('/api/tutor/conversations', authenticateUser, (req: Request, res: Respon
 app.get('/api/tutor/conversations/:courseId', authenticateUser, (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   const { courseId } = req.params;
   const conversationId = typeof req.query.conversationId === 'string' ? req.query.conversationId : undefined;
@@ -8927,10 +8950,11 @@ app.get('/api/tutor/conversations/:courseId', authenticateUser, (req: Request, r
 app.post('/api/tutor/chat', authenticateUser, async (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   if (!checkTutorRateLimit(`tutor:${user.id}`)) {
     return res.status(429).json({
+      success: false,
       error: 'Too many requests sent in a short time. Please wait a few seconds before sending another message.',
       code: 'QUOTA_EXCEEDED',
       retryable: true,
@@ -8949,10 +8973,10 @@ app.post('/api/tutor/chat', authenticateUser, async (req: Request, res: Response
   } = req.body || {};
 
   if (!question || typeof question !== 'string' || !question.trim()) {
-    return res.status(400).json({ error: 'Please enter a question before sending.' });
+    return res.status(400).json({ success: false, error: 'Please enter a question before sending.' });
   }
   if (question.trim().length > MAX_TUTOR_QUESTION_LEN) {
-    return res.status(400).json({ error: `Message is too long (max ${MAX_TUTOR_QUESTION_LEN} characters).` });
+    return res.status(400).json({ success: false, error: `Message is too long (max ${MAX_TUTOR_QUESTION_LEN} characters).` });
   }
 
   const normalizedMode: ExplanationMode =
@@ -9030,6 +9054,8 @@ app.post('/api/tutor/chat', authenticateUser, async (req: Request, res: Response
     });
 
     return res.json({
+      success: true,
+      answer: tutorResult.response,
       response: tutorResult.response,
       reply: tutorResult.response,
       intent: tutorResult.intent,
@@ -9049,10 +9075,11 @@ app.post('/api/tutor/chat', authenticateUser, async (req: Request, res: Response
 app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   if (!checkTutorRateLimit(`tutor:${user.id}`)) {
     return res.status(429).json({
+      success: false,
       error: 'Too many requests sent in a short time. Please wait a few seconds before sending another message.',
       code: 'QUOTA_EXCEEDED',
       retryable: true,
@@ -9091,11 +9118,11 @@ app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: R
 
   if (regenerate) {
     if (!existingConv || existingConv.messages.length === 0) {
-      return res.status(404).json({ error: 'No conversation found to regenerate.' });
+      return res.status(404).json({ success: false, error: 'No conversation found to regenerate.' });
     }
     const lastUserIdx = [...existingConv.messages].reverse().findIndex((m) => m.role === 'user');
     if (lastUserIdx === -1) {
-      return res.status(400).json({ error: 'No user prompt found in this conversation.' });
+      return res.status(400).json({ success: false, error: 'No user prompt found in this conversation.' });
     }
     userMsgIndex = existingConv.messages.length - 1 - lastUserIdx;
     const lastUserMsg = existingConv.messages[userMsgIndex];
@@ -9104,10 +9131,10 @@ app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: R
     historyMessages = existingConv.messages.slice(0, userMsgIndex);
   } else {
     if (!targetQuestion) {
-      return res.status(400).json({ error: 'Please enter a question before sending.' });
+      return res.status(400).json({ success: false, error: 'Please enter a question before sending.' });
     }
     if (targetQuestion.length > MAX_TUTOR_QUESTION_LEN) {
-      return res.status(400).json({ error: `Message is too long (max ${MAX_TUTOR_QUESTION_LEN} characters).` });
+      return res.status(400).json({ success: false, error: `Message is too long (max ${MAX_TUTOR_QUESTION_LEN} characters).` });
     }
   }
 
@@ -9233,7 +9260,10 @@ app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: R
 
       writeSse({
         type: 'done',
+        success: true,
+        answer: finalResponseText,
         response: finalResponseText,
+        reply: finalResponseText,
         intent: tutorResult.intent,
         explanationMode: normalizedMode,
         usedCourseContext: tutorResult.usedCourseContext,
@@ -9277,12 +9307,21 @@ app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: R
         createdAt: existingConv?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
+    } else if (!clientClosed) {
+      writeSse({
+        type: 'error',
+        success: false,
+        code: 'EMPTY_RESPONSE',
+        error: 'Gemini returned an empty response. Please retry.',
+        retryable: true,
+      });
     }
   } catch (err) {
     const classified = classifyGeminiError(err);
     if (classified.code !== 'ABORTED') {
       writeSse({
         type: 'error',
+        success: false,
         code: classified.code,
         error: classified.message,
         retryable: classified.retryable,
@@ -9299,10 +9338,11 @@ app.post('/api/tutor/chat/stream', authenticateUser, async (req: Request, res: R
 app.post('/api/tutor/regenerate', authenticateUser, async (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   if (!checkTutorRateLimit(`tutor:${user.id}`)) {
     return res.status(429).json({
+      success: false,
       error: 'Too many requests sent in a short time. Please wait briefly before retrying.',
       code: 'QUOTA_EXCEEDED',
       retryable: true,
@@ -9322,12 +9362,12 @@ app.post('/api/tutor/regenerate', authenticateUser, async (req: Request, res: Re
     : getTutorConversation(user.id, courseId);
 
   if (!existingConv || existingConv.messages.length === 0) {
-    return res.status(404).json({ error: 'No conversation found to regenerate.' });
+    return res.status(404).json({ success: false, error: 'No conversation found to regenerate.' });
   }
 
   const lastUserIdx = [...existingConv.messages].reverse().findIndex(m => m.role === 'user');
   if (lastUserIdx === -1) {
-    return res.status(400).json({ error: 'No user prompt found in this conversation.' });
+    return res.status(400).json({ success: false, error: 'No user prompt found in this conversation.' });
   }
   const userMsgIndex = existingConv.messages.length - 1 - lastUserIdx;
   const lastUserMsg = existingConv.messages[userMsgIndex];
@@ -9377,6 +9417,8 @@ app.post('/api/tutor/regenerate', authenticateUser, async (req: Request, res: Re
     });
 
     return res.json({
+      success: true,
+      answer: tutorResult.response,
       response: tutorResult.response,
       reply: tutorResult.response,
       intent: tutorResult.intent,
@@ -9396,7 +9438,7 @@ app.post('/api/tutor/regenerate', authenticateUser, async (req: Request, res: Re
 app.delete('/api/tutor/conversations/:courseId', authenticateUser, (req: Request, res: Response) => {
   const user = (req as any).user;
   if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   const { courseId } = req.params;
 
@@ -9410,6 +9452,7 @@ app.post('/api/tutor/ask', async (req: Request, res: Response) => {
   const rateKey = `ask:${req.ip || 'anon'}`;
   if (!checkTutorRateLimit(rateKey)) {
     return res.status(429).json({
+      success: false,
       error: 'Too many requests sent. Please wait briefly before asking again.',
       code: 'QUOTA_EXCEEDED',
       retryable: true,
@@ -9428,10 +9471,10 @@ app.post('/api/tutor/ask', async (req: Request, res: Response) => {
 
   const trimmedQuestion = String(question || '').trim();
   if (!trimmedQuestion) {
-    return res.status(400).json({ error: 'Please enter a question.' });
+    return res.status(400).json({ success: false, error: 'Please enter a question.' });
   }
   if (trimmedQuestion.length > MAX_TUTOR_QUESTION_LEN) {
-    return res.status(400).json({ error: `Question exceeds ${MAX_TUTOR_QUESTION_LEN} characters.` });
+    return res.status(400).json({ success: false, error: `Question exceeds ${MAX_TUTOR_QUESTION_LEN} characters.` });
   }
 
   const normalizedMode: ExplanationMode =
@@ -9476,6 +9519,8 @@ app.post('/api/tutor/ask', async (req: Request, res: Response) => {
     );
 
     return res.json({
+      success: true,
+      answer: tutorResult.response,
       reply: tutorResult.response,
       response: tutorResult.response,
       intent: tutorResult.intent,
@@ -9493,6 +9538,7 @@ app.post('/api/tutor/ask/stream', async (req: Request, res: Response) => {
   const rateKey = `ask:${req.ip || 'anon'}`;
   if (!checkTutorRateLimit(rateKey)) {
     return res.status(429).json({
+      success: false,
       error: 'Too many requests sent. Please wait briefly before asking again.',
       code: 'QUOTA_EXCEEDED',
       retryable: true,
@@ -9511,10 +9557,10 @@ app.post('/api/tutor/ask/stream', async (req: Request, res: Response) => {
 
   const trimmedQuestion = String(question || '').trim();
   if (!trimmedQuestion) {
-    return res.status(400).json({ error: 'Please enter a question.' });
+    return res.status(400).json({ success: false, error: 'Please enter a question.' });
   }
   if (trimmedQuestion.length > MAX_TUTOR_QUESTION_LEN) {
-    return res.status(400).json({ error: `Question exceeds ${MAX_TUTOR_QUESTION_LEN} characters.` });
+    return res.status(400).json({ success: false, error: `Question exceeds ${MAX_TUTOR_QUESTION_LEN} characters.` });
   }
 
   let client: GoogleGenAI;
@@ -9591,9 +9637,12 @@ app.post('/api/tutor/ask/stream', async (req: Request, res: Response) => {
     );
     writeSse({
       type: 'done',
+      success: true,
+      answer: result.response,
       response: result.response,
       reply: result.response,
       usedCourseContext: result.usedCourseContext,
+      provider: 'gemini',
       model: result.model,
     });
   } catch (err) {
@@ -9601,6 +9650,7 @@ app.post('/api/tutor/ask/stream', async (req: Request, res: Response) => {
     if (classified.code !== 'ABORTED') {
       writeSse({
         type: 'error',
+        success: false,
         code: classified.code,
         error: classified.message,
         retryable: classified.retryable,
@@ -10674,17 +10724,36 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 // Development or Production handler
 async function startServer() {
   const httpServer = http.createServer(app);
+  let viteInitError: Error | null = null;
+  let viteReady: Promise<void> = Promise.resolve();
 
   if (!isProduction) {
-    const vite = await createViteServer({
+    let viteMiddlewareHandler: ((req: Request, res: Response, next: NextFunction) => void) | null = null;
+    const disableHmr = process.env.DISABLE_HMR === 'true';
+    viteReady = createViteServer({
       server: {
         middlewareMode: true,
         allowedHosts: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: !disableHmr,
+        ws: disableHmr ? false : { server: httpServer },
       },
       appType: 'spa',
+    })
+      .then((vite) => {
+        viteMiddlewareHandler = vite.middlewares;
+      })
+      .catch((err) => {
+        viteInitError = err instanceof Error ? err : new Error(String(err));
+        console.error('Failed to initialize Vite dev middleware:', err);
+      });
+
+    app.use(async (req: Request, res: Response, next: NextFunction) => {
+      await viteReady;
+      if (viteInitError || !viteMiddlewareHandler) {
+        return res.status(500).send('Vite dev server middleware failed to initialize.');
+      }
+      return viteMiddlewareHandler(req, res, next);
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -10693,12 +10762,15 @@ async function startServer() {
     });
   }
 
-  const server = httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Course Studio server running on http://0.0.0.0:${PORT}`);
+  const server = httpServer.listen(PORT, HOST, () => {
+    console.log(`Course Studio server running on http://${HOST}:${PORT}`);
   });
 
   server.on('error', (err: any) => {
     console.error('Server error:', err);
+    if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') {
+      process.exit(1);
+    }
   });
 }
 
@@ -10712,4 +10784,5 @@ process.on('uncaughtException', (err) => {
 
 startServer().catch(err => {
   console.error('Failed to start server:', err);
+  process.exit(1);
 });

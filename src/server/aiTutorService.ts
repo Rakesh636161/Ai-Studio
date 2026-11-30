@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, FinishReason, type GenerateContentResponse } from '@google/genai';
 import type { Course, PDFDocument, TutorMessage } from '../types/index.ts';
 import {
   isGeminiModelOnCooldown,
@@ -30,6 +30,7 @@ export type TutorErrorCode =
   | 'TIMEOUT'
   | 'NETWORK_ERROR'
   | 'EMPTY_RESPONSE'
+  | 'CONTENT_BLOCKED'
   | 'ABORTED';
 
 export class TutorServiceError extends Error {
@@ -92,6 +93,8 @@ export interface GeminiHealthStatus {
 }
 
 export const DEFAULT_TUTOR_MODEL = 'gemini-4-hydrogen';
+export const TUTOR_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+export const TUTOR_MODEL_CANDIDATES = [DEFAULT_TUTOR_MODEL, TUTOR_FALLBACK_MODEL] as const;
 const TUTOR_REQUEST_TIMEOUT_MS = 45000;
 const MAX_HISTORY_TURNS = 24;
 
@@ -253,50 +256,80 @@ export async function verifyGeminiConnection(
     };
   }
 
-  try {
-    const client = aiClient || createGeminiClient(key);
-    const res = await callWithTimeout(
-      client.models.generateContent({
-        model: DEFAULT_TUTOR_MODEL,
-        contents: 'Reply with OK.',
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      }),
-      12000
-    );
-    const text = (res?.text || '').trim();
-    if (!text) {
+  const client = aiClient || createGeminiClient(key);
+  let lastClassified: TutorServiceError | null = null;
+  let sawEmptyResponse = false;
+
+  for (const candidateModel of TUTOR_MODEL_CANDIDATES) {
+    if (isGeminiModelOnCooldown(candidateModel)) {
+      continue;
+    }
+    try {
+      const res = await callWithTimeout(
+        client.models.generateContent({
+          model: candidateModel,
+          contents: 'Reply with OK.',
+        }),
+        15000
+      );
+      const text = (res?.text || '').trim();
+      if (!text) {
+        sawEmptyResponse = true;
+        continue;
+      }
       return {
         configured: true,
-        connected: false,
-        model: DEFAULT_TUTOR_MODEL,
-        code: 'EMPTY_RESPONSE',
-        message: 'Gemini responded with empty text during connection verification.',
+        connected: true,
+        model: candidateModel,
+        message: `Connected cleanly to ${candidateModel}.`,
         checkedAt,
       };
+    } catch (err) {
+      console.warn(
+        `[verifyGeminiConnection] Live probe failed on ${candidateModel}:`,
+        (err as any)?.status || '',
+        (err as any)?.message || err
+      );
+      const classified = classifyGeminiError(err);
+      lastClassified = classified;
+      if (classified.code === 'QUOTA_EXCEEDED' || classified.code === 'MODEL_UNAVAILABLE') {
+        markGeminiModelCooldown(candidateModel, err);
+        continue;
+      }
+      break;
     }
-    return {
-      configured: true,
-      connected: true,
-      model: DEFAULT_TUTOR_MODEL,
-      message: `Connected cleanly to ${DEFAULT_TUTOR_MODEL}.`,
-      checkedAt,
-    };
-  } catch (err) {
-    const classified = classifyGeminiError(err);
-    if (classified.code === 'QUOTA_EXCEEDED') {
-      markGeminiModelCooldown(DEFAULT_TUTOR_MODEL, err);
-    }
+  }
+
+  if (lastClassified) {
     return {
       configured: true,
       connected: false,
       model: DEFAULT_TUTOR_MODEL,
-      code: classified.code,
-      message: classified.message,
+      code: lastClassified.code,
+      message: lastClassified.message,
       checkedAt,
     };
   }
+
+  if (sawEmptyResponse) {
+    return {
+      configured: true,
+      connected: false,
+      model: DEFAULT_TUTOR_MODEL,
+      code: 'EMPTY_RESPONSE',
+      message: 'Gemini responded with empty text during connection verification.',
+      checkedAt,
+    };
+  }
+
+  return {
+    configured: true,
+    connected: false,
+    model: DEFAULT_TUTOR_MODEL,
+    code: 'QUOTA_EXCEEDED',
+    message: 'Gemini API rate limit or quota was exceeded for available models. Wait briefly and retry.',
+    checkedAt,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -692,6 +725,74 @@ function buildUserPromptMessage(input: TutorReplyInput): string {
 // 4. Primary Strict Gemini Orchestrator (Non-Streaming + True SSE Streaming)
 // ---------------------------------------------------------------------------
 
+const BLOCKED_FINISH_REASONS = new Set<string>([
+  FinishReason.SAFETY,
+  FinishReason.RECITATION,
+  FinishReason.BLOCKLIST,
+  FinishReason.PROHIBITED_CONTENT,
+  FinishReason.SPII,
+  FinishReason.IMAGE_SAFETY,
+]);
+
+export function extractGeminiResponseText(
+  response: Pick<GenerateContentResponse, 'text' | 'candidates' | 'promptFeedback'> | null | undefined
+): { text: string; finishReason?: string } {
+  if (!response) {
+    throw new TutorServiceError(
+      'EMPTY_RESPONSE',
+      'Gemini returned no response payload. Please retry.',
+      502,
+      true
+    );
+  }
+
+  const promptBlockReason = response.promptFeedback?.blockReason;
+  if (promptBlockReason) {
+    throw new TutorServiceError(
+      'CONTENT_BLOCKED',
+      `Your prompt could not be answered due to Gemini safety policy (${promptBlockReason}). Please rephrase your question.`,
+      422,
+      false
+    );
+  }
+
+  const firstCandidate = response.candidates?.[0];
+  const finishReason = firstCandidate?.finishReason;
+
+  // 1. Primary official @google/genai getter
+  let extracted = typeof response.text === 'string' ? response.text : '';
+
+  // 2. Fallback inspect candidate content.parts (ignoring thought parts)
+  if (!extracted && Array.isArray(firstCandidate?.content?.parts)) {
+    extracted = firstCandidate.content.parts
+      .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
+      .map((p: any) => p.text)
+      .join('');
+  }
+
+  const trimmed = extracted.trim();
+  if (!trimmed) {
+    if (finishReason && BLOCKED_FINISH_REASONS.has(finishReason)) {
+      throw new TutorServiceError(
+        'CONTENT_BLOCKED',
+        `Gemini blocked generating a reply (${finishReason}). Try rephrasing your question.`,
+        422,
+        false
+      );
+    }
+    throw new TutorServiceError(
+      'EMPTY_RESPONSE',
+      finishReason
+        ? `Gemini returned an empty response (finish reason: ${finishReason}). Please retry.`
+        : 'Gemini returned an empty response. Please retry your question.',
+      502,
+      true
+    );
+  }
+
+  return { text: trimmed, finishReason };
+}
+
 async function callWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   return Promise.race([
     promise,
@@ -752,71 +853,69 @@ export async function generateTutorReply(
   aiClient?: GoogleGenAI | null
 ): Promise<TutorReplyResult> {
   const ctx = prepareGeminiContext(input, aiClient);
+  const candidateModels = TUTOR_MODEL_CANDIDATES.filter((m) => !isGeminiModelOnCooldown(m));
 
-  if (isGeminiModelOnCooldown(ctx.model)) {
+  if (candidateModels.length === 0) {
     throw new TutorServiceError(
       'QUOTA_EXCEEDED',
-      'Gemini API is temporarily rate-limited after a recent quota response. Wait briefly and retry.',
+      'Gemini API is temporarily rate-limited across available models. Wait briefly and retry.',
       429,
       true
     );
   }
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const chat = ctx.client.chats.create({
-        model: ctx.model,
-        history: ctx.geminiHistory,
-        config: {
-          systemInstruction: ctx.systemInstruction,
-        },
-      });
+  let lastErr: TutorServiceError | null = null;
 
-      const response = await callWithTimeout(
-        chat.sendMessage({
-          message: ctx.userPrompt,
-          config: input.signal ? { abortSignal: input.signal } : undefined,
-        }),
-        TUTOR_REQUEST_TIMEOUT_MS
-      );
+  for (const modelName of candidateModels) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const chat = ctx.client.chats.create({
+          model: modelName,
+          history: ctx.geminiHistory,
+          config: {
+            systemInstruction: ctx.systemInstruction,
+          },
+        });
 
-      const text = (response?.text || '').trim();
-      if (!text) {
-        throw new TutorServiceError(
-          'EMPTY_RESPONSE',
-          'Gemini returned an empty response. Please retry your question.',
-          502,
-          true
+        const response = await callWithTimeout(
+          chat.sendMessage({
+            message: ctx.userPrompt,
+            config: input.signal ? { abortSignal: input.signal } : undefined,
+          }),
+          TUTOR_REQUEST_TIMEOUT_MS
         );
-      }
 
-      return {
-        response: text,
-        intent: ctx.intent,
-        explanationMode: ctx.explanationMode,
-        usedCourseContext: ctx.usedCourseContext,
-        provider: 'gemini',
-        model: ctx.model,
-      };
-    } catch (err) {
-      const classified = classifyGeminiError(err);
-      if (classified.code === 'QUOTA_EXCEEDED') {
-        markGeminiModelCooldown(ctx.model, err);
+        const { text } = extractGeminiResponseText(response);
+
+        return {
+          response: text,
+          intent: ctx.intent,
+          explanationMode: ctx.explanationMode,
+          usedCourseContext: ctx.usedCourseContext,
+          provider: 'gemini',
+          model: modelName,
+        };
+      } catch (err) {
+        const classified = classifyGeminiError(err);
+        lastErr = classified;
+        if (classified.code === 'QUOTA_EXCEEDED' || classified.code === 'MODEL_UNAVAILABLE') {
+          markGeminiModelCooldown(modelName, err);
+          break; // try next fallback model immediately
+        }
+        if (
+          attempt === 0 &&
+          classified.retryable &&
+          classified.code !== 'TIMEOUT' &&
+          !input.signal?.aborted
+        ) {
+          continue;
+        }
         throw classified;
       }
-      if (
-        attempt === 0 &&
-        classified.retryable &&
-        classified.code !== 'TIMEOUT' &&
-        !input.signal?.aborted
-      ) {
-        continue;
-      }
-      throw classified;
     }
   }
 
-  throw new TutorServiceError('NETWORK_ERROR', 'Unable to reach Gemini API.', 502, true);
+  throw lastErr || new TutorServiceError('NETWORK_ERROR', 'Unable to reach Gemini API.', 502, true);
 }
 
 export interface StreamTutorCallbacks {
@@ -835,75 +934,132 @@ export async function streamTutorReply(
   aiClient?: GoogleGenAI | null
 ): Promise<TutorReplyResult> {
   const ctx = prepareGeminiContext(input, aiClient);
+  const candidateModels = TUTOR_MODEL_CANDIDATES.filter((m) => !isGeminiModelOnCooldown(m));
 
-  if (isGeminiModelOnCooldown(ctx.model)) {
+  if (candidateModels.length === 0) {
     throw new TutorServiceError(
       'QUOTA_EXCEEDED',
-      'Gemini API is temporarily rate-limited after a recent quota response. Wait briefly and retry.',
+      'Gemini API is temporarily rate-limited across available models. Wait briefly and retry.',
       429,
       true
     );
   }
 
-  callbacks.onMeta?.({
-    intent: ctx.intent,
-    explanationMode: ctx.explanationMode,
-    usedCourseContext: ctx.usedCourseContext,
-    model: ctx.model,
-  });
+  let lastErr: TutorServiceError | null = null;
 
-  try {
-    const chat = ctx.client.chats.create({
-      model: ctx.model,
-      history: ctx.geminiHistory,
-      config: {
-        systemInstruction: ctx.systemInstruction,
-      },
-    });
-
-    const stream = await callWithTimeout(
-      chat.sendMessageStream({
-        message: ctx.userPrompt,
-        config: input.signal ? { abortSignal: input.signal } : undefined,
-      }),
-      TUTOR_REQUEST_TIMEOUT_MS
-    );
-
+  for (const modelName of candidateModels) {
     let fullText = '';
-    for await (const chunk of stream) {
-      if (input.signal?.aborted) {
-        break;
-      }
-      const delta = chunk?.text || '';
-      if (delta) {
-        fullText += delta;
-        callbacks.onChunk(delta, fullText);
-      }
-    }
+    try {
+      const chat = ctx.client.chats.create({
+        model: modelName,
+        history: ctx.geminiHistory,
+        config: {
+          systemInstruction: ctx.systemInstruction,
+        },
+      });
 
-    const trimmed = fullText.trim();
-    if (!trimmed && !input.signal?.aborted) {
-      throw new TutorServiceError(
-        'EMPTY_RESPONSE',
-        'Gemini stream finished without returning text. Please retry.',
-        502,
-        true
+      const stream = await callWithTimeout(
+        chat.sendMessageStream({
+          message: ctx.userPrompt,
+          config: input.signal ? { abortSignal: input.signal } : undefined,
+        }),
+        TUTOR_REQUEST_TIMEOUT_MS
       );
-    }
 
-    return {
-      response: trimmed,
-      intent: ctx.intent,
-      explanationMode: ctx.explanationMode,
-      usedCourseContext: ctx.usedCourseContext,
-      provider: 'gemini',
-      model: ctx.model,
-    };
-  } catch (err) {
-    const classified = classifyGeminiError(err);
-    if (classified.code === 'QUOTA_EXCEEDED') {
-      markGeminiModelCooldown(ctx.model, err);
+      let metaSent = false;
+      const ensureMetaSent = () => {
+        if (!metaSent) {
+          metaSent = true;
+          callbacks.onMeta?.({
+            intent: ctx.intent,
+            explanationMode: ctx.explanationMode,
+            usedCourseContext: ctx.usedCourseContext,
+            model: modelName,
+          });
+        }
+      };
+
+      let lastFinishReason: string | undefined;
+      let promptBlockReason: string | undefined;
+
+      for await (const chunk of stream) {
+        if (input.signal?.aborted) {
+          break;
+        }
+        if (chunk?.promptFeedback?.blockReason) {
+          promptBlockReason = chunk.promptFeedback.blockReason;
+        }
+        const chunkFinish = chunk?.candidates?.[0]?.finishReason;
+        if (chunkFinish) {
+          lastFinishReason = chunkFinish;
+        }
+        let delta = typeof chunk?.text === 'string' ? chunk.text : '';
+        if (!delta && Array.isArray(chunk?.candidates?.[0]?.content?.parts)) {
+          delta = chunk.candidates[0].content.parts
+            .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
+            .map((p: any) => p.text)
+            .join('');
+        }
+        if (delta) {
+          ensureMetaSent();
+          fullText += delta;
+          callbacks.onChunk(delta, fullText);
+        }
+      }
+
+      const trimmed = fullText.trim();
+      if (!trimmed && !input.signal?.aborted) {
+        if (promptBlockReason) {
+          throw new TutorServiceError(
+            'CONTENT_BLOCKED',
+            `Your prompt could not be answered due to Gemini safety policy (${promptBlockReason}). Please rephrase your question.`,
+            422,
+            false
+          );
+        }
+        if (lastFinishReason && BLOCKED_FINISH_REASONS.has(lastFinishReason)) {
+          throw new TutorServiceError(
+            'CONTENT_BLOCKED',
+            `Gemini blocked generating a reply (${lastFinishReason}). Try rephrasing your question.`,
+            422,
+            false
+          );
+        }
+        throw new TutorServiceError(
+          'EMPTY_RESPONSE',
+          lastFinishReason
+            ? `Gemini stream finished without text (finish reason: ${lastFinishReason}). Please retry.`
+            : 'Gemini stream finished without returning text. Please retry.',
+          502,
+          true
+        );
+      }
+
+      ensureMetaSent();
+      return {
+        response: trimmed,
+        intent: ctx.intent,
+        explanationMode: ctx.explanationMode,
+        usedCourseContext: ctx.usedCourseContext,
+        provider: 'gemini',
+        model: modelName,
+      };
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      lastErr = classified;
+      if (
+        !fullText &&
+        (classified.code === 'QUOTA_EXCEEDED' || classified.code === 'MODEL_UNAVAILABLE')
+      ) {
+        markGeminiModelCooldown(modelName, err);
+        continue;
+      }
+      if (classified.code === 'QUOTA_EXCEEDED') {
+        markGeminiModelCooldown(modelName, err);
+      }
+      throw classified;
     }
-    throw classified;
   }
+
+  throw lastErr || new TutorServiceError('QUOTA_EXCEEDED', 'Unable to complete Gemini stream.', 429, true);
 }

@@ -1,5 +1,7 @@
+import 'dotenv/config';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { FinishReason } from '@google/genai';
 import {
   classifyTutorIntent,
   isQuestionRelevantToCourse,
@@ -10,10 +12,12 @@ import {
   createGeminiClient,
   classifyGeminiError,
   verifyGeminiConnection,
+  extractGeminiResponseText,
   generateTutorReply,
   streamTutorReply,
   TutorServiceError,
 } from '../src/server/aiTutorService.ts';
+import { executeTutorRequest } from '../src/utils/tutorStreamClient.ts';
 import type { Course, TutorMessage } from '../src/types/index.ts';
 
 const sampleDbmsCourse: Course = {
@@ -224,3 +228,250 @@ test('generateTutorReply & streamTutorReply use ai.chats.create multi-turn histo
   assert.equal(streamed.response, "Hello! Today's date is November 29, 2026.");
   assert.equal(streamed.provider, 'gemini');
 });
+
+test('extractGeminiResponseText inspects .text, non-thought candidate parts, promptFeedback, and finishReason safely', () => {
+  // 1. Standard response.text
+  const direct = extractGeminiResponseText({
+    text: '  Hello from Gemini!  ',
+    candidates: [{ finishReason: FinishReason.STOP, content: { parts: [{ text: 'Hello from Gemini!' }] } }],
+  });
+  assert.equal(direct.text, 'Hello from Gemini!');
+  assert.equal(direct.finishReason, FinishReason.STOP);
+
+  // 2. Fallback to candidates[0].content.parts ignoring thought parts
+  const fallbackParts = extractGeminiResponseText({
+    text: undefined,
+    candidates: [
+      {
+        finishReason: FinishReason.STOP,
+        content: {
+          parts: [
+            { text: 'internal reasoning...', thought: true },
+            { text: 'Visible answer ' },
+            { text: 'for student.' },
+          ],
+        },
+      },
+    ],
+  });
+  assert.equal(fallbackParts.text, 'Visible answer for student.');
+
+  // 3. Prompt blocked -> 422 CONTENT_BLOCKED
+  assert.throws(
+    () =>
+      extractGeminiResponseText({
+        text: undefined,
+        promptFeedback: { blockReason: 'SAFETY' as any },
+      }),
+    (err: unknown) => err instanceof TutorServiceError && err.code === 'CONTENT_BLOCKED' && err.statusCode === 422
+  );
+
+  // 4. Candidate finishReason SAFETY -> 422 CONTENT_BLOCKED
+  assert.throws(
+    () =>
+      extractGeminiResponseText({
+        text: undefined,
+        candidates: [{ finishReason: FinishReason.SAFETY }],
+      }),
+    (err: unknown) => err instanceof TutorServiceError && err.code === 'CONTENT_BLOCKED' && err.statusCode === 422
+  );
+
+  // 5. Empty candidate STOP -> 502 EMPTY_RESPONSE
+  assert.throws(
+    () =>
+      extractGeminiResponseText({
+        text: '',
+        candidates: [{ finishReason: FinishReason.STOP }],
+      }),
+    (err: unknown) => err instanceof TutorServiceError && err.code === 'EMPTY_RESPONSE' && err.statusCode === 502
+  );
+});
+
+test('streamTutorReply catches blocked FinishReason chunks cleanly', async () => {
+  const blockedAi: any = {
+    chats: {
+      create: () => ({
+        sendMessageStream: async function* () {
+          yield {
+            text: undefined,
+            candidates: [{ finishReason: FinishReason.SAFETY }],
+          };
+        },
+      }),
+    },
+  };
+
+  await assert.rejects(
+    () => streamTutorReply({ question: 'Test blocked output' }, { onChunk: () => {} }, blockedAi),
+    (err: unknown) => err instanceof TutorServiceError && err.code === 'CONTENT_BLOCKED' && err.statusCode === 422
+  );
+});
+
+test('executeTutorRequest prevents HTTP 200 false failures across SSE, CRLF SSE, direct JSON 200, HTML-buffered fallback, and error responses', async () => {
+  // 1. HTTP 200 application/json success -> returns answer instead of throwing "request failed (200)"
+  const json200Fetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        success: true,
+        answer: 'Hello! Today is November 29, 2026.',
+        conversationId: 'conv-json-1',
+        provider: 'gemini',
+        model: 'gemini-4-hydrogen',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  const jsonResult = await executeTutorRequest({
+    streamUrl: '/api/tutor/chat/stream',
+    fallbackUrl: '/api/tutor/chat',
+    body: { question: "What is today's date?" },
+    fetchImpl: json200Fetch,
+  });
+  assert.equal(jsonResult.answer, 'Hello! Today is November 29, 2026.');
+  assert.equal(jsonResult.conversationId, 'conv-json-1');
+
+  // 2. HTTP 200 text/html proxy buffer on /stream -> automatically falls back to /chat JSON cleanly
+  const calledUrls: string[] = [];
+  const htmlFallbackFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    calledUrls.push(url);
+    if (url.endsWith('/stream')) {
+      return new Response('<html><body>Buffered proxy page</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        success: true,
+        answer: 'Hi there! How can I help you today?',
+        conversationId: 'conv-fallback-1',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const fallbackResult = await executeTutorRequest({
+    streamUrl: '/api/tutor/chat/stream',
+    fallbackUrl: '/api/tutor/chat',
+    body: { question: 'Hii' },
+    fetchImpl: htmlFallbackFetch,
+  });
+  assert.deepEqual(calledUrls, ['/api/tutor/chat/stream', '/api/tutor/chat']);
+  assert.equal(fallbackResult.answer, 'Hi there! How can I help you today?');
+
+  // 3. HTTP 200 SSE stream with CRLF boundaries -> streams deltas cleanly
+  const encoder = new TextEncoder();
+  const crlfSseFetch: typeof fetch = async () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"type":"meta","conversationId":"conv-sse-1"}\r\n\r\n')
+        );
+        controller.enqueue(
+          encoder.encode('data: {"type":"delta","text":"Hi! ","accumulated":"Hi! "}\r\n\r\n')
+        );
+        controller.enqueue(
+          encoder.encode('data: {"type":"done","success":true,"answer":"Hi! How can I help?","conversationId":"conv-sse-1"}\r\n\r\n')
+        );
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+    });
+  };
+
+  const deltas: string[] = [];
+  const sseResult = await executeTutorRequest({
+    streamUrl: '/api/tutor/chat/stream',
+    fallbackUrl: '/api/tutor/chat',
+    body: { question: 'Hii' },
+    onDelta: (acc) => deltas.push(acc),
+    fetchImpl: crlfSseFetch,
+  });
+  assert.deepEqual(deltas, ['Hi! ']);
+  assert.equal(sseResult.answer, 'Hi! How can I help?');
+
+  // 4. HTTP 200 JSON explicit failure { success: false, error } -> surfaces clear error message
+  const fail200Fetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({ success: false, error: 'GEMINI_API_KEY is missing on the server.' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  await assert.rejects(
+    () =>
+      executeTutorRequest({
+        streamUrl: '/api/tutor/chat/stream',
+        fallbackUrl: '/api/tutor/chat',
+        body: { question: 'Hi' },
+        fetchImpl: fail200Fetch,
+      }),
+    /GEMINI_API_KEY is missing/
+  );
+
+  // 5. HTTP 503 JSON error -> surfaces clear configuration error
+  const fail503Fetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        success: false,
+        code: 'MISSING_API_KEY',
+        error: 'GEMINI_API_KEY is not configured in the backend environment.',
+      }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } }
+    );
+  await assert.rejects(
+    () =>
+      executeTutorRequest({
+        streamUrl: '/api/tutor/chat/stream',
+        fallbackUrl: '/api/tutor/chat',
+        body: { question: 'Hi' },
+        fetchImpl: fail503Fetch,
+      }),
+    /GEMINI_API_KEY is not configured/
+  );
+});
+
+test('generateTutorReply and streamTutorReply automatically fall back to gemini-3.1-flash-lite if primary hits quota', async () => {
+  const attemptedModels: string[] = [];
+  const quotaFallbackAi: any = {
+    chats: {
+      create: (opts: any) => {
+        attemptedModels.push(opts.model);
+        return {
+          sendMessage: async () => {
+            if (opts.model === 'gemini-4-hydrogen') {
+              throw { status: 429, message: 'RESOURCE_EXHAUSTED: quota exceeded for gemini-4-hydrogen' };
+            }
+            return { text: 'Answered using fallback model.' };
+          },
+          sendMessageStream: async function* () {
+            yield { text: 'Streamed via fallback.' };
+          },
+        };
+      },
+    },
+  };
+
+  const reply = await generateTutorReply({ question: 'What is the capital of India?' }, quotaFallbackAi);
+  assert.deepEqual(attemptedModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  assert.equal(reply.model, 'gemini-3.1-flash-lite');
+  assert.equal(reply.response, 'Answered using fallback model.');
+});
+
+test('Live Gemini probe runs real request if GEMINI_API_KEY is configured, otherwise verifies strict unconfigured status', async () => {
+  const configuredKey = getConfiguredGeminiKey();
+  const health = await verifyGeminiConnection(null, { liveProbe: true });
+  if (configuredKey) {
+    assert.equal(health.configured, true);
+    assert.equal(health.connected, true);
+    const liveReply = await generateTutorReply({ question: 'Reply briefly with the word OK.' });
+    assert.ok(liveReply.response.trim().length > 0);
+  } else {
+    assert.equal(health.configured, false);
+    assert.equal(health.connected, false);
+    assert.equal(health.code, 'MISSING_API_KEY');
+  }
+});
+

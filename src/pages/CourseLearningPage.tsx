@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { Course, CourseChapter, VideoRecommendation } from '../types';
 import { MarkdownView } from '../components/MarkdownView';
+import { executeTutorRequest } from '../utils/tutorStreamClient';
 
 export const CourseLearningPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -382,11 +383,10 @@ export const CourseLearningPage: React.FC = () => {
     tutorAbortRef.current = controller;
 
     try {
-      const res = await fetch('/api/tutor/ask/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
+      const result = await executeTutorRequest({
+        streamUrl: '/api/tutor/ask/stream',
+        fallbackUrl: '/api/tutor/ask',
+        body: {
           question: q,
           courseId: course.id,
           courseTitle: course.title,
@@ -394,69 +394,22 @@ export const CourseLearningPage: React.FC = () => {
           conceptContext: currentChapter.description,
           explanationStyle: style,
           history: priorHistory,
-        }),
+        },
+        signal: controller.signal,
+        onDelta: (accumulated) => {
+          setTutorChat((prev) => {
+            if (prev.length === 0) return prev;
+            const updated = [...prev];
+            updated[updated.length - 1] = { ...updated[updated.length - 1], text: accumulated };
+            return updated;
+          });
+        },
       });
 
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('text/event-stream')) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `Request failed (${res.status}). Check GEMINI_API_KEY configuration.`);
-      }
-      if (!res.body) {
-        throw new Error('Streaming response unavailable.');
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      let accumulated = '';
-      let finalDoneText = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-        let boundary = sseBuffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const rawEvent = sseBuffer.slice(0, boundary);
-          sseBuffer = sseBuffer.slice(boundary + 2);
-          boundary = sseBuffer.indexOf('\n\n');
-          const dataLine = rawEvent
-            .split('\n')
-            .filter((l) => l.startsWith('data:'))
-            .map((l) => l.slice(5).trim())
-            .join('');
-          if (!dataLine) continue;
-          let evt: any;
-          try {
-            evt = JSON.parse(dataLine);
-          } catch {
-            continue;
-          }
-          if (evt.type === 'delta') {
-            accumulated = typeof evt.accumulated === 'string' ? evt.accumulated : accumulated + (evt.text || '');
-            setTutorChat((prev) => {
-              if (prev.length === 0) return prev;
-              const updated = [...prev];
-              updated[updated.length - 1] = { ...updated[updated.length - 1], text: accumulated };
-              return updated;
-            });
-          } else if (evt.type === 'error') {
-            throw new Error(evt.error || 'Gemini streaming failed.');
-          } else if (evt.type === 'done') {
-            finalDoneText = evt.response || evt.reply || accumulated;
-          }
-        }
-      }
-
-      const finalText = (finalDoneText || accumulated).trim();
-      if (!finalText) {
-        throw new Error('No response received from Gemini API. Please retry.');
-      }
       setTutorChat((prev) => {
         if (prev.length === 0) return prev;
         const updated = [...prev];
-        updated[updated.length - 1] = { ...updated[updated.length - 1], text: finalText };
+        updated[updated.length - 1] = { ...updated[updated.length - 1], text: result.answer };
         return updated;
       });
     } catch (err: any) {
