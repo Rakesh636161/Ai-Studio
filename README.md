@@ -1,60 +1,175 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# 🎓 AI Course Studio
 
-# Course Studio – AI Course Generator
+### AI-Powered Learning and Course Management Platform
 
-A modern, responsive web application for creating and managing professional educational courses using intelligent AI-powered technology.
+## 📌 About the Project
 
-## Key Features
+AI Course Studio is an AI-powered educational platform designed to enhance the learning experience through intelligent learning assistance, video analysis, course management, and personalized educational features.
 
-- **Multi-PDF Syllabus & Module Extraction**: Upload chapter/module PDF documents (e.g., Module 1 DBMS) to generate courses focused strictly on your curriculum.
-- **Sequential Lecture Locking**: Lecture 1 is unlocked by default; subsequent lectures remain locked until the student achieves **&ge; 75%** on the lecture assessment.
-- **5-Question Lecture Assessments**:
-  - **3 Multiple-Choice Questions (MCQs)** with immediate grading.
-  - **2 Written / Problem-Solving Questions** solved in student notebooks, verified by handwritten page photo upload or text solution evaluated with Gemini AI.
-- **Secure Email Authentication**: Strict email validation and 6-digit OTP password reset system.
-- **Unlimited Course Creation**: Free unlimited course creation for all learners.
-- **Interactive Video Player**: Integrated YouTube lecture videos for each chapter.
+The platform combines modern web technologies with Artificial Intelligence to provide an interactive and user-friendly learning environment.
 
-## Tech Stack
+## ✨ Key Features
 
-- **Frontend**: React 19, TypeScript, Tailwind CSS v4, Lucide React, Motion, Canvas-Confetti
-- **Backend**: Node.js, Express, tsx
-- **AI Engine**: Google Gemini API (`@google/genai`)
+- **AI Tutor:** AI-powered learning assistance to support students.
+- **Video Analysis:** Video analysis pipeline for processing and analyzing educational video content.
+- **Video Recommendations:** Video recommendation functionality to support learning.
+- **Examinations:** Exam-related functionality for evaluating learning progress.
+- **Certificates:** Certificate generation and management functionality.
+- **Interactive Interface:** User-friendly interface for an improved learning experience.
+- **AI Integration:** Integration with Google Generative AI services.
 
-## Run Locally
+## 🛠️ Technologies Used
 
-**Prerequisites:** Node.js (v18+)
+### Frontend
+- TypeScript
+- React
+- JSX / TSX
+- Vite
+- CSS
 
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
+### Backend
+- Node.js
+- TypeScript
+- Express (if used in the project)
 
-2. **Configure Environment Variables:**
-   Copy `.env.example` to `.env` and set your `GEMINI_API_KEY`:
-   ```bash
-   cp .env.example .env
-   ```
-   Add your Gemini API key to `.env`:
-   ```env
-   GEMINI_API_KEY="your-gemini-api-key"
-   PORT=3000
-   ```
+### AI & Integration
+- Google Generative AI
+- API Integration
 
-3. **Start the Development Server:**
-   ```bash
-   npm run dev
-   ```
-   Open [http://localhost:3000](http://localhost:3000) in your browser.
+### Development Tools
+- npm
+- Bun
+- Git
+- GitHub
 
-4. **Build for Production:**
-   ```bash
-   npm run build
-   npm start
-   ```
+## 📂 Project Structure
 
-## License
+```text
+AI-Course-Studio/
+│
+├── .aistudio/
+│
+├── public/
+│   └── assets/
+│       └── aistudio/
+│
+├── src/
+│   ├── assets/
+│   │   └── images/
+│   │
+│   ├── components/
+│   ├── pages/
+│   ├── server/
+│   ├── types/
+│   ├── utils/
+│   │
+│   ├── App.tsx
+│   ├── index.css
+│   └── main.tsx
+│
+├── tests/
+│   ├── aiTutor.test.ts
+│   ├── videoAnalysisPipeline.test.ts
+│   └── videoRecommendation.test.ts
+│
+├── .env.example
+├── .gitignore
+├── README.md
+├── bun.lock
+├── index.html
+├── metadata.json
+├── package.json
+├── server.ts
+├── tsconfig.json
+└── vite.config.ts
+```
 
-Apache-2.0
+## ⚙️ Installation and Setup
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/Rakesh636161/Ai-Studio.git
+```
+
+### 2. Navigate to the Project Folder
+
+```bash
+cd Ai-Studio
+```
+
+### 3. Install Dependencies
+
+```bash
+npm install
+```
+
+### 4. Configure Environment Variables
+
+Create a `.env` file using the provided `.env.example` file.
+
+Add the API keys required by the application.
+
+```env
+GEMINI_API_KEY=your_api_key_here
+```
+
+Use the exact environment variable names specified by your project.
+
+**Important:** Never upload your actual API keys or `.env` file to GitHub.
+
+### 5. Run the Development Server
+
+```bash
+npm run dev
+```
+
+Open the local URL displayed in your terminal.
+
+## 🏗️ Build for Production
+
+To create a production build, run:
+
+```bash
+npm run build
+```
+
+To preview the production build, run:
+
+```bash
+npm run preview
+```
+
+## 🧪 Testing
+
+The project includes test files for:
+
+- AI Tutor
+- Video Analysis Pipeline
+- Video Recommendation
+
+## 🔐 Security
+
+- API keys are stored using environment variables.
+- Sensitive credentials should not be committed to GitHub.
+- The `.env.example` file provides a template for environment configuration.
+
+## 🚀 Future Enhancements
+
+- Enhanced AI-powered personalized learning.
+- Additional interactive learning features.
+- Improved video-based learning experiences.
+- Advanced student progress tracking.
+- More intelligent course recommendations.
+
+## 👨‍💻 Developer
+
+**Project Name:** AI Course Studio
+
+**Primary Programming Language:** TypeScript
+
+**Project Type:** AI-Based Educational Platform
+
+## 📄 License
+
+This project is developed for educational and learning purposes.
